@@ -133,15 +133,15 @@ const RAW_RULES: &[(SensitiveKind, &str)] = &[
         SensitiveKind::JwtToken,
         r"(?-u:\b)eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}(?-u:\b)",
     ),
-    // PEM-encoded private key blocks.
+    // PEM-encoded private key blocks (matches full BEGIN..END block, truncated Base64 body, or bare header).
     (
         SensitiveKind::PrivateKey,
-        r"-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----",
+        r"(?s)-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----(?:.*?-----END (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----|(?:(?:\r?\n[A-Za-z0-9+/=]{16,})+(?:\r?\n[A-Za-z0-9+/=]{2,})?))?",
     ),
-    // Database / broker connection URIs containing embedded `user:password@host`.
+    // Database / broker connection URIs containing embedded `user:password@host` or `:password@host` (e.g. Redis).
     (
         SensitiveKind::DatabaseUrl,
-        r#"(?-u:\b)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s:@/"'<>]{1,128}:[^\s@/"'<>]{1,128}@[^\s/"'<>]+"#,
+        r#"(?-u:\b)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^\s:@/"'<>]{0,128}:[^\s@/"'<>]{1,128}@[^\s/"'<>]+"#,
     ),
     // Mainland China 11-digit mobile numbers (ASCII boundary works directly adjacent to CJK).
     (
@@ -355,6 +355,53 @@ mod tests {
         assert!(!redacted.contains("10.0.0.5"));
         assert!(redacted.contains("[REDACTED:DatabaseUrl]"));
         assert!(redacted.contains("bogus_ip=192.168.999.999"));
+    }
+
+    #[test]
+    fn redacts_full_multiline_pem_blocks_and_password_only_redis_uris() {
+        let full_pem = concat!(
+            "before\n",
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n",
+            "QyNTUxOQAAACBSUPERSECRETKEYBODYLINE1234567890ABCDEF==\n",
+            "-----END OPENSSH PRIVATE KEY-----\n",
+            "after"
+        );
+        let redacted_full = redact_sensitive_data(full_pem);
+        assert!(redacted_full.contains("[REDACTED:PrivateKey]"));
+        assert!(!redacted_full.contains("b3BlbnNzaC1rZXktdjE"));
+        assert!(!redacted_full.contains("SUPERSECRETKEYBODYLINE"));
+        assert!(!redacted_full.contains("END OPENSSH PRIVATE KEY"));
+        assert!(redacted_full.starts_with("before\n"));
+        assert!(redacted_full.ends_with("\nafter"));
+
+        // Truncated PEM without END line must still redact the Base64 body lines, preserving trailing prose
+        let truncated_pem = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIEpAIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg\n",
+            "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo=\n\n",
+            "请帮我排查配置问题"
+        );
+        let redacted_trunc = redact_sensitive_data(truncated_pem);
+        assert!(redacted_trunc.contains("[REDACTED:PrivateKey]"));
+        assert!(!redacted_trunc.contains("MIIEpAIBAAKCAQEA"));
+        assert!(!redacted_trunc.contains("YWJjZGVmZ2hp"));
+        assert!(redacted_trunc.contains("请帮我排查配置问题"));
+
+        // Password-only Redis URI without username (`redis://:pass@host:6379`)
+        let redis =
+            "缓存配置 redis://:s3cr3tPass!@127.0.0.1:6379/0 与 rediss://:tok99@cache.prod:6380";
+        let hits = scan_sensitive_data(redis);
+        assert_eq!(
+            hits.iter()
+                .filter(|h| h.kind == SensitiveKind::DatabaseUrl)
+                .count(),
+            2
+        );
+        let redacted_redis = redact_sensitive_data(redis);
+        assert!(!redacted_redis.contains("s3cr3tPass!"));
+        assert!(!redacted_redis.contains("tok99"));
+        assert!(redacted_redis.contains("[REDACTED:DatabaseUrl]"));
     }
 
     #[test]

@@ -10,6 +10,7 @@
 //!   * >5 MB payload circuit breaker & 80 ms delayed-rendering read timeout guard
 //!   * `changeCount` verification so newer clipboard writes are never overwritten.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -24,6 +25,10 @@ pub const SNAPSHOT_READ_TIMEOUT: Duration = Duration::from_millis(80);
 /// Global monotonic paste transaction generation used to prevent concurrent transactions
 /// from clobbering each other's clipboard state.
 static PASTE_TX_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide mutex serializing the `[snapshot_clipboard -> write_transient_text -> send_paste]`
+/// critical section (and final restore check) while staying unlocked during `restore_delay`.
+static PASTE_CRITICAL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Returns the current global paste transaction generation.
 pub fn current_paste_generation() -> u64 {
@@ -256,25 +261,33 @@ pub fn execute_paste_transaction_with_delay<B: PasteBackend>(
     chord: PasteChord,
     restore_delay: Duration,
 ) -> Result<RestoreOutcome, OsError> {
-    let tx_gen = bump_paste_generation();
+    let (tx_gen, snapshot, skip_reason, expected_change_count) = {
+        let _critical_guard = PASTE_CRITICAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tx_gen = bump_paste_generation();
 
-    if chord == PasteChord::ClipboardOnlyFallback {
-        backend.write_transient_text(text)?;
-        return Ok(RestoreOutcome::KeptForManualPaste);
-    }
-
-    let snapshot = backend.snapshot_clipboard();
-    let skip_reason = match &snapshot {
-        Some(s) if s.read_elapsed > SNAPSHOT_READ_TIMEOUT => {
-            Some(RestoreOutcome::SkippedReadTimeout)
+        if chord == PasteChord::ClipboardOnlyFallback {
+            backend.write_transient_text(text)?;
+            return Ok(RestoreOutcome::KeptForManualPaste);
         }
-        Some(s) if s.payload.len() > MAX_SNAPSHOT_BYTES => Some(RestoreOutcome::SkippedTooLarge),
-        None => Some(RestoreOutcome::SkippedNoPreviousContent),
-        _ => None,
-    };
 
-    let expected_change_count = backend.write_transient_text(text)?;
-    backend.send_paste(chord)?;
+        let snapshot = backend.snapshot_clipboard();
+        let skip_reason = match &snapshot {
+            Some(s) if s.read_elapsed > SNAPSHOT_READ_TIMEOUT => {
+                Some(RestoreOutcome::SkippedReadTimeout)
+            }
+            Some(s) if s.payload.len() > MAX_SNAPSHOT_BYTES => {
+                Some(RestoreOutcome::SkippedTooLarge)
+            }
+            None => Some(RestoreOutcome::SkippedNoPreviousContent),
+            _ => None,
+        };
+
+        let expected_change_count = backend.write_transient_text(text)?;
+        backend.send_paste(chord)?;
+        (tx_gen, snapshot, skip_reason, expected_change_count)
+    };
 
     if let Some(reason) = skip_reason {
         return Ok(reason);
@@ -283,6 +296,10 @@ pub fn execute_paste_transaction_with_delay<B: PasteBackend>(
     if !restore_delay.is_zero() {
         std::thread::sleep(restore_delay);
     }
+
+    let _restore_guard = PASTE_CRITICAL_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
     if current_paste_generation() != tx_gen {
         return Ok(RestoreOutcome::SkippedSuperseded);
@@ -314,8 +331,9 @@ pub mod windows_win32 {
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
-        MapVirtualKeyW, SendInput, VK_CONTROL, VK_SHIFT,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_CONTROL, VK_LWIN, VK_MENU,
+        VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
@@ -465,20 +483,27 @@ pub mod windows_win32 {
         }
     }
 
-    /// Injects `Ctrl+V` or `Ctrl+Shift+V` via Win32 `SendInput`, populating hardware scan codes
-    /// with `MapVirtualKeyW` for broad compatibility with Electron, games, and RDP hosts.
+    /// Injects `Ctrl+V` or `Ctrl+Shift+V` via Win32 `SendInput`:
+    /// - Checks `GetAsyncKeyState` and releases any currently held physical modifier keys
+    ///   (`Alt`, `Shift`, `LWin`, `RWin`, `Ctrl`) first so fast `Alt+Space -> Enter` or
+    ///   `Ctrl+Enter` transitions never synthesize unintended chords (like `Ctrl+Alt+V`).
+    /// - Populates hardware scan codes via `MapVirtualKeyW` for Electron/RDP compatibility.
     pub fn send_paste_chord(chord: PasteChord) -> Result<(), OsError> {
         let vk_v: u16 = 0x56;
         let key_event = |vk: u16, up: bool| {
             // SAFETY: Pure Win32 virtual-key to scan-code lookup.
             let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+            let mut flags = if up { KEYEVENTF_KEYUP } else { 0 };
+            if vk == VK_LWIN || vk == VK_RWIN {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
             INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: vk,
                         wScan: scan,
-                        dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                        dwFlags: flags,
                         time: 0,
                         dwExtraInfo: 0,
                     },
@@ -486,26 +511,39 @@ pub mod windows_win32 {
             }
         };
 
-        let mut inputs = match chord {
-            PasteChord::CtrlV => vec![
-                key_event(VK_CONTROL, false),
-                key_event(vk_v, false),
-                key_event(vk_v, true),
-                key_event(VK_CONTROL, true),
-            ],
-            PasteChord::CtrlShiftV => vec![
-                key_event(VK_CONTROL, false),
-                key_event(VK_SHIFT, false),
-                key_event(vk_v, false),
-                key_event(vk_v, true),
-                key_event(VK_SHIFT, true),
-                key_event(VK_CONTROL, true),
-            ],
-            PasteChord::ClipboardOnlyFallback => return Ok(()),
-            PasteChord::CmdV => {
-                return Err(OsError::Unsupported("CmdV is macOS-only".to_string()));
+        if chord == PasteChord::ClipboardOnlyFallback {
+            return Ok(());
+        }
+        if chord == PasteChord::CmdV {
+            return Err(OsError::Unsupported("CmdV is macOS-only".to_string()));
+        }
+
+        let mut inputs = Vec::with_capacity(11);
+        for mod_vk in [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_CONTROL] {
+            // SAFETY: Pure Win32 async key state query; MSB (0x8000) indicates key currently down.
+            let state = unsafe { GetAsyncKeyState(mod_vk as i32) as u16 };
+            if (state & 0x8000) != 0 {
+                inputs.push(key_event(mod_vk, true));
             }
-        };
+        }
+
+        match chord {
+            PasteChord::CtrlV => {
+                inputs.push(key_event(VK_CONTROL, false));
+                inputs.push(key_event(vk_v, false));
+                inputs.push(key_event(vk_v, true));
+                inputs.push(key_event(VK_CONTROL, true));
+            }
+            PasteChord::CtrlShiftV => {
+                inputs.push(key_event(VK_CONTROL, false));
+                inputs.push(key_event(VK_SHIFT, false));
+                inputs.push(key_event(vk_v, false));
+                inputs.push(key_event(vk_v, true));
+                inputs.push(key_event(VK_SHIFT, true));
+                inputs.push(key_event(VK_CONTROL, true));
+            }
+            PasteChord::ClipboardOnlyFallback | PasteChord::CmdV => unreachable!(),
+        }
 
         // SAFETY: `inputs` is a contiguous initialized array of `INPUT` structs.
         let sent = unsafe {
@@ -713,5 +751,134 @@ mod tests {
         assert_eq!(out, RestoreOutcome::Restored);
         assert!(backend.restored);
         assert_eq!(backend.last_chord, Some(PasteChord::CtrlShiftV));
+    }
+
+    #[test]
+    fn concurrent_paste_transactions_serialize_critical_section_and_supersede_cleanly() {
+        use std::sync::Arc;
+
+        let _guard = PASTE_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        #[derive(Default)]
+        struct SharedClip {
+            content: Vec<u8>,
+            change_count: u64,
+            trace: Vec<&'static str>,
+        }
+
+        struct ConcurrentBackend {
+            tag: &'static str,
+            shared: Arc<Mutex<SharedClip>>,
+            paste_hold: Duration,
+        }
+
+        impl PasteBackend for ConcurrentBackend {
+            fn snapshot_clipboard(&self) -> Option<ClipboardSnapshot> {
+                let mut s = self.shared.lock().unwrap();
+                s.trace.push(match self.tag {
+                    "t1" => "t1-snapshot",
+                    _ => "t2-snapshot",
+                });
+                Some(ClipboardSnapshot {
+                    payload: s.content.clone(),
+                    read_elapsed: Duration::from_millis(1),
+                })
+            }
+
+            fn write_transient_text(&mut self, text: &str) -> Result<u64, OsError> {
+                let mut s = self.shared.lock().unwrap();
+                s.trace.push(match self.tag {
+                    "t1" => "t1-write",
+                    _ => "t2-write",
+                });
+                s.content = text.as_bytes().to_vec();
+                s.change_count += 1;
+                Ok(s.change_count)
+            }
+
+            fn current_change_count(&self) -> u64 {
+                self.shared.lock().unwrap().change_count
+            }
+
+            fn send_paste(&mut self, _chord: PasteChord) -> Result<(), OsError> {
+                if !self.paste_hold.is_zero() {
+                    std::thread::sleep(self.paste_hold);
+                }
+                let mut s = self.shared.lock().unwrap();
+                s.trace.push(match self.tag {
+                    "t1" => "t1-paste",
+                    _ => "t2-paste",
+                });
+                Ok(())
+            }
+
+            fn restore_snapshot(&mut self, snapshot: &ClipboardSnapshot) -> Result<(), OsError> {
+                let mut s = self.shared.lock().unwrap();
+                s.trace.push(match self.tag {
+                    "t1" => "t1-restore",
+                    _ => "t2-restore",
+                });
+                s.content = snapshot.payload.clone();
+                s.change_count += 1;
+                Ok(())
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(SharedClip {
+            content: b"original".to_vec(),
+            change_count: 1,
+            trace: Vec::new(),
+        }));
+
+        let s1 = Arc::clone(&shared);
+        let s2 = Arc::clone(&shared);
+        let (r1, r2) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(move || {
+                let mut b1 = ConcurrentBackend {
+                    tag: "t1",
+                    shared: s1,
+                    paste_hold: Duration::from_millis(25),
+                };
+                execute_paste_transaction_with_delay(
+                    &mut b1,
+                    "prompt-1",
+                    PasteChord::CtrlV,
+                    Duration::from_millis(80),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            let h2 = scope.spawn(move || {
+                let mut b2 = ConcurrentBackend {
+                    tag: "t2",
+                    shared: s2,
+                    paste_hold: Duration::ZERO,
+                };
+                execute_paste_transaction_with_delay(
+                    &mut b2,
+                    "prompt-2",
+                    PasteChord::CtrlV,
+                    Duration::from_millis(15),
+                )
+            });
+            (h1.join().unwrap().unwrap(), h2.join().unwrap().unwrap())
+        });
+
+        assert_eq!(r1, RestoreOutcome::SkippedSuperseded);
+        assert_eq!(r2, RestoreOutcome::Restored);
+
+        let trace = shared.lock().unwrap().trace.clone();
+        // Critical sections must NOT interleave!
+        assert_eq!(
+            trace,
+            vec![
+                "t1-snapshot",
+                "t1-write",
+                "t1-paste",
+                "t2-snapshot",
+                "t2-write",
+                "t2-paste",
+                "t2-restore",
+            ]
+        );
     }
 }

@@ -51,11 +51,11 @@ export type SensitiveKind =
   | "api_key"
   | "aws_access_key"
   | "jwt_token"
+  | "private_key"
+  | "database_url"
   | "chinese_mobile"
   | "chinese_id_card"
   | "private_ipv4"
-  | "pem_private_key"
-  | "database_uri"
   | (string & {});
 
 export interface SensitiveFinding {
@@ -63,6 +63,8 @@ export interface SensitiveFinding {
   preview: string;
   byte_start: number;
   byte_end: number;
+  utf16_start?: number;
+  utf16_end?: number;
 }
 
 export interface RenderResponse {

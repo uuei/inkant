@@ -30,7 +30,9 @@ export function App() {
   const [mode, setMode] = useState<"spotlight" | "studio">(initialMode);
   const [dark, setDark] = useState<boolean>(readInitialDark);
   const [assets, setAssets] = useState<AssetSummary[]>([]);
-  const [studioTargetId, setStudioTargetId] = useState<string | undefined>(initialAssetId);
+  const [studioTarget, setStudioTarget] = useState<{ id: string; nonce: number } | undefined>(
+    initialAssetId ? { id: initialAssetId, nonce: 0 } : undefined,
+  );
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -94,7 +96,7 @@ export function App() {
                 ? (payload as { assetId: string }).assetId
                 : undefined;
           if (nextId) {
-            setStudioTargetId(nextId);
+            setStudioTarget((prev) => ({ id: nextId, nonce: (prev?.nonce ?? 0) + 1 }));
           }
         });
         if (disposed) {
@@ -120,7 +122,9 @@ export function App() {
       void inkantApi.openStudioWindow(assetId);
       return;
     }
-    setStudioTargetId(assetId);
+    if (assetId) {
+      setStudioTarget((prev) => ({ id: assetId, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
     setMode("studio");
   }, []);
 
@@ -167,7 +171,7 @@ export function App() {
       >
         <StudioView
           assets={assets}
-          initialAssetId={studioTargetId}
+          initialAssetTarget={studioTarget}
           dark={dark}
           onToggleDark={() => setDark((d) => !d)}
           onBackToSpotlight={handleBackToSpotlight}

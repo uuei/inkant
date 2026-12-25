@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 inkant-core.workspace = true
 minijinja.workspace = true
+rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

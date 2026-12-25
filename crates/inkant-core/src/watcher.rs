@@ -184,6 +184,38 @@ impl VaultWatcher {
         self.rx.recv_timeout(timeout).ok()
     }
 
+    /// Blocks efficiently (zero CPU polling) until at least one external vault event arrives,
+    /// coalescing any additional already-queued events into a single batch.
+    /// Returns `None` once the watcher channel closes.
+    pub fn recv_events_blocking(&self) -> Option<Vec<VaultEvent>> {
+        let first = self.rx.recv().ok()?;
+        let mut batch = vec![first];
+        while let Ok(ev) = self.rx.try_recv() {
+            batch.push(ev);
+        }
+        Some(batch)
+    }
+
+    /// Blocks efficiently until external vault changes arrive and returns the deduplicated
+    /// list of affected Markdown paths (`Vec::new()` signals a full rescan event).
+    /// Returns `None` once the watcher channel closes.
+    pub fn recv_batch(&self) -> Option<Vec<PathBuf>> {
+        let events = self.recv_events_blocking()?;
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(events.len());
+        let mut paths = Vec::with_capacity(events.len());
+        for ev in events {
+            match ev {
+                VaultEvent::Modified(p) | VaultEvent::Removed(p) => {
+                    if seen.insert(p.clone()) {
+                        paths.push(p);
+                    }
+                }
+                VaultEvent::Rescan => return Some(Vec::new()),
+            }
+        }
+        Some(paths)
+    }
+
     /// Drains all currently queued external events without blocking.
     pub fn drain_events(&self) -> Vec<VaultEvent> {
         let mut out = Vec::new();
@@ -261,6 +293,26 @@ mod tests {
         assert!(
             matches!(ev, Some(VaultEvent::Modified(ref p)) if p.file_name() == ext_file.file_name()),
             "expected external Modified event, got {ev:?}"
+        );
+
+        // 3. Blocking recv_batch wakes on external write without polling.
+        let batch_file = hidden_vault.join("batch-note.md");
+        let batch_clone = batch_file.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            write_atomic(
+                &batch_clone,
+                "---\nid: batch\ntitle: Batch\n---\n\nhello batch",
+            )
+            .expect("batch write");
+        });
+        let paths = watcher.recv_batch().expect("recv_batch returns paths");
+        writer.join().expect("writer join");
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.file_name() == batch_file.file_name()),
+            "expected batch-note.md in {paths:?}"
         );
     }
 }

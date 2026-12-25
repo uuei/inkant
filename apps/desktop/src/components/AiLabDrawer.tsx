@@ -103,12 +103,14 @@ export function AiLabDrawer({
     };
   }, [open, promptBody]);
 
-  // Effect 3: Clear Arena results and cancel in-flight runs when switching active card
+  // Effect 3: Clear Arena & Polish state and cancel in-flight runs when switching active card
   useEffect(() => {
     arenaReqIdRef.current += 1;
     setArenaResults([]);
     setArenaError(null);
     setRunningArena(false);
+    setPolishResult(null);
+    setSelectedLines({});
   }, [assetId]);
 
   if (!open) return null;

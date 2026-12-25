@@ -452,6 +452,8 @@ const TOKEN_CHAR_RE = /^[A-Za-z0-9_-]$/;
 const IP_BOUNDARY_RE = /^[0-9A-Za-z.]$/;
 const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 
+const UTF8_ENCODER = new TextEncoder();
+
 function formatRedactedKind(kind: SensitiveKind): string {
   switch (kind) {
     case "api_key":
@@ -460,23 +462,31 @@ function formatRedactedKind(kind: SensitiveKind): string {
       return "AwsAccessKey";
     case "jwt_token":
       return "JwtToken";
+    case "private_key":
+    case "pem_private_key":
+      return "PrivateKey";
+    case "database_url":
+    case "database_uri":
+      return "DatabaseUrl";
     case "chinese_mobile":
       return "ChineseMobile";
     case "chinese_id_card":
       return "ChineseIdCard";
     case "private_ipv4":
       return "PrivateIpv4";
-    case "pem_private_key":
-      return "PemPrivateKey";
-    case "database_uri":
-      return "DatabaseUri";
     default:
       return String(kind);
   }
 }
 
 function maskSensitivePreview(kind: SensitiveKind, raw: string): string {
-  if (kind === "pem_private_key") return "-----BEGIN PRIVATE KEY-----…";
+  if (kind === "private_key" || kind === "pem_private_key") {
+    return "-----BEGIN PRIVATE KEY-----…";
+  }
+  if (kind === "database_url" || kind === "database_uri") {
+    const masked = raw.replace(/:\/\/[^@]*@/, "://***@");
+    return masked.length <= 28 ? masked : `${masked.slice(0, 24)}…`;
+  }
   if (kind === "chinese_mobile" && raw.length === 11) {
     return `${raw.slice(0, 3)}****${raw.slice(-2)}`;
   }
@@ -488,39 +498,51 @@ function maskSensitivePreview(kind: SensitiveKind, raw: string): string {
 }
 
 export function scanSensitiveLocal(text: string): SensitiveFinding[] {
+  if (!text) return [];
   const rules: Array<{
     kind: SensitiveKind;
     re: RegExp;
-    boundary?: RegExp;
+    prevBoundary?: RegExp;
+    nextBoundary?: RegExp;
   }> = [
     {
-      kind: "pem_private_key",
-      re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g,
+      kind: "private_key",
+      re: /-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----(?:[\s\S]*?-----END (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----|(?:[ \t]*\r?\n[A-Za-z0-9+/=]{16,})+)?/g,
+    },
+    {
+      kind: "database_url",
+      re: /(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?):\/\/[^\s:@/"'<>]{0,128}:[^\s@/"'<>]{1,128}@[A-Za-z0-9._~:/?#[\]@!$&()*+,;=%-]+/g,
+      prevBoundary: ASCII_WORD_RE,
     },
     {
       kind: "api_key",
       re: /(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{10,}|LTAI[A-Za-z0-9]{16,})/g,
-      boundary: TOKEN_CHAR_RE,
+      prevBoundary: TOKEN_CHAR_RE,
+      nextBoundary: TOKEN_CHAR_RE,
     },
     {
       kind: "aws_access_key",
       re: /(?:AKIA|ASIA)[0-9A-Z]{16}/g,
-      boundary: ASCII_WORD_RE,
+      prevBoundary: ASCII_WORD_RE,
+      nextBoundary: ASCII_WORD_RE,
     },
     {
       kind: "jwt_token",
       re: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
-      boundary: TOKEN_CHAR_RE,
+      prevBoundary: TOKEN_CHAR_RE,
+      nextBoundary: TOKEN_CHAR_RE,
     },
     {
       kind: "chinese_id_card",
       re: /[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]/g,
-      boundary: ASCII_ALNUM_RE,
+      prevBoundary: ASCII_ALNUM_RE,
+      nextBoundary: ASCII_ALNUM_RE,
     },
     {
       kind: "chinese_mobile",
       re: /1[3-9]\d{9}/g,
-      boundary: ASCII_ALNUM_RE,
+      prevBoundary: ASCII_ALNUM_RE,
+      nextBoundary: ASCII_ALNUM_RE,
     },
     {
       kind: "private_ipv4",
@@ -528,42 +550,48 @@ export function scanSensitiveLocal(text: string): SensitiveFinding[] {
         `(?:10\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}|192\\.168\\.${IPV4_OCTET}\\.${IPV4_OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${IPV4_OCTET}\\.${IPV4_OCTET})`,
         "g",
       ),
-      boundary: IP_BOUNDARY_RE,
+      prevBoundary: IP_BOUNDARY_RE,
+      nextBoundary: IP_BOUNDARY_RE,
     },
   ];
 
-  const rawHits: SensitiveFinding[] = [];
-  for (const { kind, re, boundary } of rules) {
+  const rawHits: Array<SensitiveFinding & { utf16_start: number; utf16_end: number }> = [];
+  for (const { kind, re, prevBoundary, nextBoundary } of rules) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
       const raw = m[0];
       const start = m.index;
       const end = start + raw.length;
-      if (boundary) {
+      if (prevBoundary) {
         const prev = start > 0 ? text[start - 1] : "";
-        const next = end < text.length ? text[end] : "";
-        if ((prev && boundary.test(prev)) || (next && boundary.test(next))) {
-          continue;
-        }
+        if (prev && prevBoundary.test(prev)) continue;
       }
+      if (nextBoundary) {
+        const next = end < text.length ? text[end] : "";
+        if (next && nextBoundary.test(next)) continue;
+      }
+      const byteStart = UTF8_ENCODER.encode(text.slice(0, start)).length;
+      const byteEnd = byteStart + UTF8_ENCODER.encode(raw).length;
       rawHits.push({
         kind,
         preview: maskSensitivePreview(kind, raw),
-        byte_start: start,
-        byte_end: end,
+        byte_start: byteStart,
+        byte_end: byteEnd,
+        utf16_start: start,
+        utf16_end: end,
       });
     }
   }
 
-  // Sort by earliest start, longest span first, then filter nested/overlapping matches
-  rawHits.sort((a, b) => a.byte_start - b.byte_start || b.byte_end - a.byte_end);
+  // Sort by earliest UTF-16 start, longest span first, then filter nested/overlapping matches
+  rawHits.sort((a, b) => a.utf16_start - b.utf16_start || b.utf16_end - a.utf16_end);
   const merged: SensitiveFinding[] = [];
   let cursor = 0;
   for (const hit of rawHits) {
-    if (hit.byte_start < cursor) continue;
+    if (hit.utf16_start < cursor) continue;
     merged.push(hit);
-    cursor = hit.byte_end;
+    cursor = hit.utf16_end;
   }
   return merged;
 }
@@ -574,10 +602,12 @@ export function redactSensitiveLocal(text: string): string {
   let out = "";
   let cursor = 0;
   for (const f of findings) {
-    if (f.byte_start < cursor) continue;
-    out += text.slice(cursor, f.byte_start);
+    const start = f.utf16_start ?? f.byte_start;
+    const end = f.utf16_end ?? f.byte_end;
+    if (start < cursor) continue;
+    out += text.slice(cursor, start);
     out += `[REDACTED:${formatRedactedKind(f.kind)}]`;
-    cursor = f.byte_end;
+    cursor = end;
   }
   out += text.slice(cursor);
   return out;

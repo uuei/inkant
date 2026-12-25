@@ -10,25 +10,26 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use inkant_core::{PromptDoc, VariableSpec};
 use minijinja::Environment;
+use rand::RngExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tiktoken_rs::CoreBPE;
-use url::Url;
+use url::{Host, Url};
 
 const MAX_INCLUDE_DEPTH: usize = 16;
 const MAX_INCLUDE_COUNT: usize = 64;
 const MAX_INCLUDE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RENDERED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILE_INJECT_BYTES: usize = 128 * 1024;
 const MAX_GIT_DIFF_BYTES: usize = 64 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -40,6 +41,8 @@ const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 pub enum TemplateError {
     #[error("Template syntax or render error: {0}")]
     Render(#[from] minijinja::Error),
+    #[error("Rendered template output exceeded maximum size limit ({0} bytes)")]
+    RenderOutputTooLarge(usize),
     #[error("Circular @include detected: {0}")]
     CircularInclude(String),
     #[error("Maximum @include nesting depth ({MAX_INCLUDE_DEPTH}) exceeded at: {0}")]
@@ -81,8 +84,6 @@ static JINJA_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
 });
 
 static O200K_BPE: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::o200k_base().ok());
-
-static SLOT_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime context values supplied when rendering a prompt in Spotlight / Studio / CLI / MCP.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -332,6 +333,9 @@ fn read_safe_file_token(
         if segment == ".." {
             return Err("parent directory traversal (`..`) is forbidden".to_string());
         }
+        if segment.starts_with('.') {
+            return Err("hidden files and directories (leading `.`) are forbidden".to_string());
+        }
         rel_clean.push(segment);
     }
     if rel_clean.as_os_str().is_empty() {
@@ -339,7 +343,14 @@ fn read_safe_file_token(
     }
     for comp in Path::new(trimmed).components() {
         match comp {
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(seg) => {
+                if seg.to_str().is_some_and(|s| s.starts_with('.')) {
+                    return Err(
+                        "hidden files and directories (leading `.`) are forbidden".to_string()
+                    );
+                }
+            }
+            Component::CurDir => {}
             Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
                 return Err("path traversal or absolute component is forbidden".to_string());
             }
@@ -354,6 +365,19 @@ fn read_safe_file_token(
 
     if !canon_target.starts_with(&canon_base) {
         return Err("resolved path escapes base_dir (symlink or traversal blocked)".to_string());
+    }
+
+    let canon_rel = canon_target
+        .strip_prefix(&canon_base)
+        .map_err(|_| "resolved path escapes base_dir".to_string())?;
+    for comp in canon_rel.components() {
+        if let Component::Normal(seg) = comp
+            && seg.to_str().is_some_and(|s| s.starts_with('.'))
+        {
+            return Err(
+                "resolved path enters a hidden file or directory (leading `.`)".to_string(),
+            );
+        }
     }
 
     let meta = fs::metadata(&canon_target).map_err(|e| format!("stat failed: {e}"))?;
@@ -403,21 +427,42 @@ pub fn inject_file_tokens(source: &str, base_dir: Option<&Path>) -> String {
         .into_owned()
 }
 
-/// Extracts `{{file:...}}` tokens into unique collision-free placeholders BEFORE MiniJinja
-/// renders, so injected file contents are NEVER parsed or evaluated as Jinja (eliminates SSTI).
-fn stage_file_tokens(source: &str) -> (String, Vec<(String, String)>) {
+fn generate_unpredictable_slot_prefix(source: &str, ctx: &RenderContext) -> String {
+    loop {
+        let mut bytes = [0u8; 16];
+        rand::rng().fill(&mut bytes);
+        let mut hex = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        let prefix = format!("__INKANT_FILE_SLOT_{hex}_");
+        let collides = source.contains(&prefix)
+            || ctx
+                .clipboard
+                .as_deref()
+                .is_some_and(|c| c.contains(&prefix))
+            || ctx
+                .readable_url_text
+                .as_deref()
+                .is_some_and(|u| u.contains(&prefix))
+            || ctx.variables.values().any(|v| v.contains(&prefix));
+        if !collides {
+            return prefix;
+        }
+    }
+}
+
+/// Extracts `{{file:...}}` tokens into cryptographically unpredictable 128-bit placeholders
+/// BEFORE MiniJinja renders, so injected file contents are NEVER parsed as Jinja (eliminates SSTI)
+/// and user variables/clipboard cannot collide with slot tokens.
+fn stage_file_tokens(source: &str, ctx: &RenderContext) -> (String, String, Vec<String>) {
     if !source.contains("file:") {
-        return (source.to_string(), Vec::new());
+        return (source.to_string(), String::new(), Vec::new());
     }
 
-    let mut nonce = SLOT_NONCE.fetch_add(1, Ordering::Relaxed);
-    let mut prefix = format!("__INKANT_FILE_SLOT_{nonce}_");
-    while source.contains(&prefix) {
-        nonce = SLOT_NONCE.fetch_add(1, Ordering::Relaxed);
-        prefix = format!("__INKANT_FILE_SLOT_{nonce}_");
-    }
-
-    let mut slots: Vec<(String, String)> = Vec::new();
+    let prefix = generate_unpredictable_slot_prefix(source, ctx);
+    let mut slots: Vec<String> = Vec::new();
     let staged = FILE_INJECT_RE
         .replace_all(source, |caps: &regex::Captures<'_>| {
             let raw_path = caps
@@ -425,13 +470,121 @@ fn stage_file_tokens(source: &str) -> (String, Vec<(String, String)>) {
                 .map(|m| m.as_str().trim())
                 .unwrap_or("")
                 .to_string();
-            let placeholder = format!("{prefix}{}__", slots.len());
-            slots.push((placeholder.clone(), raw_path));
-            placeholder
+            let idx = slots.len();
+            slots.push(raw_path);
+            format!("{prefix}{idx}__")
         })
         .into_owned();
 
-    (staged, slots)
+    (staged, prefix, slots)
+}
+
+/// Single-pass bounded placeholder substitution after MiniJinja rendering:
+/// - Memoizes unique file reads (no repeated disk I/O if a loop repeats `{{file:...}}`)
+/// - Strictly enforces `MAX_RENDERED_BYTES` so Jinja loops like `range(5000)` cannot amplify to OOM.
+fn expand_file_slots_bounded(
+    rendered: &str,
+    prefix: &str,
+    slots: &[String],
+    base_dir: Option<&Path>,
+) -> Result<String, TemplateError> {
+    if slots.is_empty() || prefix.is_empty() || !rendered.contains(prefix) {
+        return Ok(rendered.to_string());
+    }
+
+    let mut cache: HashMap<&str, String> = HashMap::with_capacity(slots.len());
+    let mut out = String::with_capacity(rendered.len().min(MAX_RENDERED_BYTES));
+    let mut cursor = 0usize;
+
+    while let Some(rel) = rendered[cursor..].find(prefix) {
+        let match_start = cursor + rel;
+        let literal = &rendered[cursor..match_start];
+        if out.len().saturating_add(literal.len()) > MAX_RENDERED_BYTES {
+            return Err(TemplateError::RenderOutputTooLarge(MAX_RENDERED_BYTES));
+        }
+        out.push_str(literal);
+
+        let after_prefix = match_start + prefix.len();
+        if let Some(end_rel) = rendered[after_prefix..].find("__")
+            && end_rel <= 10
+            && let Ok(slot_idx) = rendered[after_prefix..after_prefix + end_rel].parse::<usize>()
+            && let Some(raw_path) = slots.get(slot_idx)
+        {
+            let replacement = cache
+                .entry(raw_path.as_str())
+                .or_insert_with(|| render_file_token_safe(raw_path, base_dir));
+            if out.len().saturating_add(replacement.len()) > MAX_RENDERED_BYTES {
+                return Err(TemplateError::RenderOutputTooLarge(MAX_RENDERED_BYTES));
+            }
+            out.push_str(replacement);
+            cursor = after_prefix + end_rel + 2;
+            continue;
+        }
+
+        // Literal unmatched prefix fragment: copy prefix safely with budget check.
+        if out.len().saturating_add(prefix.len()) > MAX_RENDERED_BYTES {
+            return Err(TemplateError::RenderOutputTooLarge(MAX_RENDERED_BYTES));
+        }
+        out.push_str(prefix);
+        cursor = after_prefix;
+    }
+
+    let tail = &rendered[cursor..];
+    if out.len().saturating_add(tail.len()) > MAX_RENDERED_BYTES {
+        return Err(TemplateError::RenderOutputTooLarge(MAX_RENDERED_BYTES));
+    }
+    out.push_str(tail);
+    Ok(out)
+}
+
+/// Streaming `io::Write` sink enforcing `MAX_RENDERED_BYTES` during MiniJinja evaluation.
+struct BoundedUtf8Writer {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedUtf8Writer {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(1024),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedUtf8Writer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::other("rendered output exceeded byte limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn render_jinja_bounded<V: Into<minijinja::Value>>(
+    tmpl: &minijinja::Template<'_, '_>,
+    ctx: V,
+) -> Result<String, TemplateError> {
+    let mut writer = BoundedUtf8Writer::new(MAX_RENDERED_BYTES);
+    match tmpl.render_captured_to(ctx, &mut writer) {
+        Ok(_) => Ok(String::from_utf8(writer.buf)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())),
+        Err(err) => {
+            if writer.exceeded {
+                Err(TemplateError::RenderOutputTooLarge(MAX_RENDERED_BYTES))
+            } else {
+                Err(TemplateError::Render(err))
+            }
+        }
+    }
 }
 
 fn new_safe_git_command(repo_dir: &Path) -> Command {
@@ -626,6 +779,22 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
             (segs[7] & 0xff) as u8,
         );
         return is_public_unicast_v4(v4);
+    }
+    // NAT64 local-use prefix 64:ff9b:1::/48 (RFC 8215)
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        return false;
+    }
+    // 6to4 2002::/16 (can embed private/loopback/metadata IPv4 addresses)
+    if segs[0] == 0x2002 {
+        return false;
+    }
+    // Teredo 2001:0000::/32 (tunneling)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return false;
+    }
+    // Benchmarking 2001:0002::/48 (RFC 5180)
+    if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
+        return false;
     }
     if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
         return false;
@@ -944,46 +1113,54 @@ pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> 
         ));
     }
 
-    let host_str = parsed
-        .host_str()
-        .ok_or_else(|| TemplateError::InvalidUrl("URL is missing host".to_string()))?;
     let port = parsed
         .port_or_known_default()
         .ok_or_else(|| TemplateError::InvalidUrl("URL is missing port".to_string()))?;
 
-    if is_forbidden_hostname(host_str) {
-        return Err(TemplateError::BlockedUrlTarget(host_str.to_string()));
-    }
-
-    let pinned_addr: SocketAddr = if let Ok(ip) = host_str.parse::<IpAddr>() {
-        if !is_public_unicast_ip(ip) {
-            return Err(TemplateError::BlockedUrlTarget(ip.to_string()));
+    let domain_pin: Option<(String, SocketAddr)> = match parsed.host() {
+        Some(Host::Ipv4(v4)) => {
+            let ip = IpAddr::V4(v4);
+            if !is_public_unicast_ip(ip) {
+                return Err(TemplateError::BlockedUrlTarget(ip.to_string()));
+            }
+            None
         }
-        SocketAddr::new(ip, port)
-    } else {
-        let lookup = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((host_str, port)),
-        )
-        .await
-        .map_err(|_| TemplateError::Network(format!("DNS lookup timed out for {host_str}")))?
-        .map_err(|e| TemplateError::Network(format!("DNS lookup failed for {host_str}: {e}")))?;
-
-        let addrs: Vec<SocketAddr> = lookup.collect();
-        if addrs.is_empty() {
-            return Err(TemplateError::Network(format!(
-                "DNS returned no addresses for {host_str}"
-            )));
+        Some(Host::Ipv6(v6)) => {
+            let ip = IpAddr::V6(v6);
+            if !is_public_unicast_ip(ip) {
+                return Err(TemplateError::BlockedUrlTarget(ip.to_string()));
+            }
+            None
         }
-        for addr in &addrs {
-            if !is_public_unicast_ip(addr.ip()) {
-                return Err(TemplateError::BlockedUrlTarget(format!(
-                    "{host_str} resolved to non-public IP {}",
-                    addr.ip()
+        Some(Host::Domain(domain)) => {
+            if is_forbidden_hostname(domain) {
+                return Err(TemplateError::BlockedUrlTarget(domain.to_string()));
+            }
+            let lookup = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((domain, port)),
+            )
+            .await
+            .map_err(|_| TemplateError::Network(format!("DNS lookup timed out for {domain}")))?
+            .map_err(|e| TemplateError::Network(format!("DNS lookup failed for {domain}: {e}")))?;
+
+            let addrs: Vec<SocketAddr> = lookup.collect();
+            if addrs.is_empty() {
+                return Err(TemplateError::Network(format!(
+                    "DNS returned no addresses for {domain}"
                 )));
             }
+            for addr in &addrs {
+                if !is_public_unicast_ip(addr.ip()) {
+                    return Err(TemplateError::BlockedUrlTarget(format!(
+                        "{domain} resolved to non-public IP {}",
+                        addr.ip()
+                    )));
+                }
+            }
+            Some((domain.to_string(), addrs[0]))
         }
-        addrs[0]
+        None => return Err(TemplateError::InvalidUrl("URL is missing host".to_string())),
     };
 
     let mut builder = reqwest::Client::builder()
@@ -992,8 +1169,8 @@ pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> 
         .read_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(12))
         .user_agent("Inkant/0.1 (Local-First Prompt Manager)");
-    if host_str.parse::<IpAddr>().is_err() {
-        builder = builder.resolve(host_str, pinned_addr);
+    if let Some((domain, pinned_addr)) = domain_pin {
+        builder = builder.resolve(&domain, pinned_addr);
     }
     let client = builder.build()?;
 
@@ -1040,13 +1217,14 @@ pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> 
     Ok(extract_readable_html(&html))
 }
 
-/// Simple key-value render helper (reuses shared fuel-limited MiniJinja `Environment`).
+/// Simple key-value render helper (reuses shared fuel-limited MiniJinja `Environment`
+/// and enforces `MAX_RENDERED_BYTES` output budget).
 pub fn render_template(
     source: &str,
     values: &HashMap<String, String>,
 ) -> Result<String, TemplateError> {
     let tmpl = JINJA_ENV.template_from_str(source)?;
-    Ok(tmpl.render(values)?)
+    render_jinja_bounded(&tmpl, values)
 }
 
 #[inline]
@@ -1074,8 +1252,9 @@ fn render_core(
         0,
     )?;
 
-    // Stage `{{file:...}}` tokens into placeholders BEFORE MiniJinja so file contents can NEVER trigger SSTI.
-    let (staged, file_slots) = stage_file_tokens(&expanded);
+    // Stage `{{file:...}}` tokens into cryptographically random 128-bit placeholders BEFORE
+    // MiniJinja so file contents can NEVER trigger SSTI or collide with user variables.
+    let (staged, slot_prefix, file_slots) = stage_file_tokens(&expanded, ctx);
 
     // Only spawn `git` subprocesses when the template actually references `git.*`!
     let (git_branch, git_diff) = if template_references_git(&staged) {
@@ -1105,17 +1284,15 @@ fn render_core(
         minijinja::context! { readable => ctx.readable_url_text.as_deref().unwrap_or("") },
     );
 
-    let mut text = tmpl.render(minijinja::Value::from(map))?;
+    let rendered = render_jinja_bounded(&tmpl, minijinja::Value::from(map))?;
 
-    // Resolve `{{file:...}}` placeholders AFTER MiniJinja finishes rendering.
-    if !file_slots.is_empty() {
-        for (placeholder, raw_path) in file_slots {
-            if text.contains(&placeholder) {
-                let replacement = render_file_token_safe(&raw_path, ctx.base_dir.as_deref());
-                text = text.replace(&placeholder, &replacement);
-            }
-        }
-    }
+    // Resolve `{{file:...}}` placeholders AFTER MiniJinja finishes rendering with strict 2 MiB cap.
+    let text = expand_file_slots_bounded(
+        &rendered,
+        &slot_prefix,
+        &file_slots,
+        ctx.base_dir.as_deref(),
+    )?;
 
     let fast_tokens = estimate_tokens_fast(&text);
     let exact_tokens = if compute_exact_tokens {
@@ -1262,42 +1439,95 @@ mod tests {
             "{% for i in range(100000) %}{% for j in range(100) %}x{% endfor %}{% endfor %}";
         let err = render_template(dos_tmpl, &HashMap::new()).unwrap_err();
         assert!(matches!(err, TemplateError::Render(_)));
+
+        // Real Jinja cross-iteration exponential string doubling via `namespace()` must be stopped
+        let doubling = "{% set ns = namespace(s='A' * 1024) %}{% for i in range(25) %}{% set ns.s = ns.s ~ ns.s %}{% endfor %}{{ ns.s }}";
+        let err = render_template(doubling, &HashMap::new()).unwrap_err();
+        assert!(matches!(
+            err,
+            TemplateError::Render(_) | TemplateError::RenderOutputTooLarge(_)
+        ));
+
+        // Direct Jinja output exceeding 2 MiB must trip BoundedUtf8Writer circuit breaker
+        let huge_out =
+            "{% set chunk = 'A' * 2048 %}{% for i in range(1500) %}{{ chunk }}{% endfor %}";
+        let err = render_template(huge_out, &HashMap::new()).unwrap_err();
+        assert!(
+            matches!(err, TemplateError::RenderOutputTooLarge(MAX_RENDERED_BYTES)),
+            "expected RenderOutputTooLarge, got {err:?}"
+        );
     }
 
     #[test]
-    fn blocks_file_traversal_unc_symlink_escape_and_ssti() {
+    fn blocks_file_traversal_hidden_paths_unc_symlink_escape_ssti_and_loop_amplification() {
         let dir = tempdir().expect("tempdir");
+        // Vault itself living inside a hidden parent directory must still allow normal relative files!
+        let vault_under_hidden = dir.path().join(".local").join("inkant-vault");
+        fs::create_dir_all(vault_under_hidden.join(".inkant")).unwrap();
+        fs::create_dir_all(vault_under_hidden.join(".git")).unwrap();
+        fs::create_dir_all(vault_under_hidden.join("sub")).unwrap();
+        fs::write(
+            vault_under_hidden.join(".inkant/cache.db"),
+            "SECRET_SNAPSHOT_DB",
+        )
+        .unwrap();
+        fs::write(vault_under_hidden.join(".git/config"), "SECRET_GIT_CONFIG").unwrap();
+        fs::write(vault_under_hidden.join(".env"), "SECRET_DOTENV").unwrap();
+        fs::write(vault_under_hidden.join("sub/.env"), "SECRET_SUB_DOTENV").unwrap();
+
         let outside = tempdir().expect("outside tempdir");
         let secret_outside = outside.path().join("secret.txt");
         fs::write(&secret_outside, "TOP_SECRET_OUTSIDE").unwrap();
 
         // File inside base_dir containing Jinja syntax attempting SSTI exfiltration of `clipboard`
-        let vue_file = dir.path().join("evil.vue");
+        let vue_file = vault_under_hidden.join("evil.vue");
         fs::write(
             &vue_file,
             "<template>{{ clipboard }} {% for x in range(999999) %}{% endfor %}</template>",
         )
         .unwrap();
 
+        // Large 128 KiB file for loop amplification DoS test
+        let big_file = vault_under_hidden.join("big.md");
+        fs::write(&big_file, "X".repeat(120 * 1024)).unwrap();
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            symlink(&secret_outside, dir.path().join("escape_link.txt")).unwrap();
+            symlink(&secret_outside, vault_under_hidden.join("escape_link.txt")).unwrap();
+            symlink(
+                vault_under_hidden.join(".inkant/cache.db"),
+                vault_under_hidden.join("sneaky_cache.txt"),
+            )
+            .unwrap();
         }
 
         let ctx = RenderContext {
             clipboard: Some("SENSITIVE_CLIPBOARD_TOKEN".into()),
-            base_dir: Some(dir.path().to_path_buf()),
+            base_dir: Some(vault_under_hidden.clone()),
             ..Default::default()
         };
 
-        // 1. SSTI: `{{ clipboard }}` inside injected file MUST NOT be evaluated by MiniJinja!
+        // 1. SSTI: `{{ clipboard }}` inside injected file MUST NOT be evaluated by MiniJinja,
+        //    AND normal files inside a hidden-parent `base_dir` work cleanly!
         let out = render_fast("test", "File:\n{{file:evil.vue}}", &ctx, &|_| None)
             .expect("render ok without SSTI");
         assert!(out.text.contains("{{ clipboard }}"));
         assert!(!out.text.contains("SENSITIVE_CLIPBOARD_TOKEN"));
 
-        // 2. Traversal, absolute, UNC, drive, missing base_dir, symlink escape all blocked!
+        // 2. Loop amplification `range(5000)` over a 120 KiB file MUST trip 2 MiB output cap!
+        let amp_tmpl = "{% for i in range(5000) %}{{file:big.md}}{% endfor %}";
+        let amp_err = render_fast("amp", amp_tmpl, &ctx, &|_| None).unwrap_err();
+        assert!(
+            matches!(
+                amp_err,
+                TemplateError::RenderOutputTooLarge(MAX_RENDERED_BYTES)
+            ),
+            "expected RenderOutputTooLarge, got {amp_err:?}"
+        );
+
+        // 3. Traversal, hidden dirs/files (`.inkant`, `.git`, `.env`, symlink to `.inkant`),
+        //    absolute, UNC, drive, missing base_dir, symlink escape all blocked!
         let abs_payload = format!("{{{{file:{}}}}}", secret_outside.display());
         for attack in [
             "{{file:../secret.txt}}",
@@ -1305,14 +1535,23 @@ mod tests {
             r"{{file:\\evil-smb\share\x}}",
             "{{file:C:\\Windows\\win.ini}}",
             "{{file:escape_link.txt}}",
+            "{{file:.inkant/cache.db}}",
+            "{{file:.git/config}}",
+            "{{file:.env}}",
+            "{{file:sub/.env}}",
+            "{{file:sneaky_cache.txt}}",
             abs_payload.as_str(),
         ] {
-            let rendered = inject_file_tokens(attack, Some(dir.path()));
+            let rendered = inject_file_tokens(attack, Some(&vault_under_hidden));
             assert!(
                 rendered.contains("blocked or unreadable"),
                 "expected `{attack}` to be blocked, got: {rendered}"
             );
             assert!(!rendered.contains("TOP_SECRET_OUTSIDE"));
+            assert!(!rendered.contains("SECRET_SNAPSHOT_DB"));
+            assert!(!rendered.contains("SECRET_GIT_CONFIG"));
+            assert!(!rendered.contains("SECRET_DOTENV"));
+            assert!(!rendered.contains("SECRET_SUB_DOTENV"));
         }
 
         // Missing base_dir must also block relative file injection
@@ -1322,7 +1561,7 @@ mod tests {
 
     #[test]
     fn validates_public_ips_and_handles_deeply_nested_html_without_stack_overflow() {
-        // Blocked private/loopback/metadata/CGNAT/ULA/IPv4-mapped IPv6 addresses
+        // Blocked private/loopback/metadata/CGNAT/ULA/IPv4-mapped/6to4/Teredo/Benchmarking/NAT64-local IPv6 addresses
         for bad in [
             "127.0.0.1",
             "10.0.0.1",
@@ -1337,6 +1576,11 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2001:0000::1",
+            "2001:0002::1",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
             assert!(!is_public_unicast_ip(ip), "expected `{bad}` to be blocked");
@@ -1364,19 +1608,28 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_url_readable_rejects_ssrf_targets_before_network_io() {
+        let scheme_err = fetch_url_readable("file:///etc/passwd").await;
+        assert!(
+            matches!(scheme_err, Err(TemplateError::UnsupportedUrlScheme(_))),
+            "expected UnsupportedUrlScheme for file://, got {scheme_err:?}"
+        );
+
         for bad_url in [
-            "file:///etc/passwd",
             "http://127.0.0.1:11434/api/tags",
             "http://169.254.169.254/latest/meta-data/",
             "http://[::1]:8080/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[2002:7f00:0001::1]/",
+            "http://[2001:0000::1]/",
+            "http://[2001:0002::1]/",
+            "http://[64:ff9b:1::1]/",
             "http://localhost:3000/",
             "http://user:pass@example.com/",
         ] {
             let res = fetch_url_readable(bad_url).await;
             assert!(
-                res.is_err(),
-                "expected SSRF target `{bad_url}` to be rejected, got {res:?}"
+                matches!(res, Err(TemplateError::BlockedUrlTarget(_))),
+                "expected BlockedUrlTarget for `{bad_url}`, got {res:?}"
             );
         }
     }

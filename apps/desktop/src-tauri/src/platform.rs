@@ -1,9 +1,12 @@
 //! Platform-isolated desktop OS helpers for Inkant (Windows-first, macOS & Linux ready):
 //! - Private directory creation with Unix `0700` permissions
 //! - Spotlight Win32 tool-window styling (`WS_EX_TOOLWINDOW`, cleared `WS_EX_APPWINDOW`)
-//! - Foreground window capture & restoration across Spotlight show/hide cycles
+//! - Foreground window capture & pre-hide restoration with `GetForegroundWindow()` verification
+//!   (degrades gracefully to `ClipboardOnlyFallback` if focus did not arrive within 100ms)
 //! - Real system clipboard read (`read_system_clipboard_text`)
-//! - Lossless paste & delayed clipboard restore transaction backed by `inkant_os::execute_paste_transaction_with_delay`.
+//! - Lossless paste & delayed clipboard restore transaction backed by `inkant_os::execute_paste_transaction_with_delay`,
+//!   with proper Win32 `CloseClipboard()` before `clipboard_sequence_number()`, 60ms macOS focus buffer,
+//!   and Linux X11 `xsel`-first non-blocking clipboard writes with clean child reaping.
 
 use std::fs;
 use std::path::Path;
@@ -55,6 +58,22 @@ pub fn capture_active_foreground_window() -> Option<ForegroundWindowInfo> {
     }
 }
 
+/// Initiates foreground focus restoration BEFORE hiding the Spotlight window so Windows
+/// `SetForegroundWindow` executes while Inkant still owns foreground privilege (avoiding
+/// `ForegroundLockTimeout` rejections).
+pub fn prepare_focus_restore_before_hide(foreground: Option<&ForegroundWindowInfo>) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(fg) = foreground {
+            let _ = inkant_os::windows_win32::restore_foreground_window(fg.native_handle);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = foreground;
+    }
+}
+
 /// Reads plain UTF-8 text from the OS clipboard, returning `None` cleanly on empty clipboard,
 /// unsupported environments, or non-text payloads (never errors/panics).
 pub fn read_system_clipboard_text() -> Option<String> {
@@ -76,8 +95,8 @@ pub fn read_system_clipboard_text() -> Option<String> {
     }
 }
 
-/// Restores the previously captured foreground window (if any) and executes the lossless
-/// clipboard paste + adaptive delayed restore state machine from `inkant-os`.
+/// Verifies focus arrival and executes the lossless clipboard paste + adaptive delayed
+/// restore state machine from `inkant-os`.
 pub fn perform_os_paste(
     text: &str,
     foreground: Option<&ForegroundWindowInfo>,
@@ -88,11 +107,22 @@ pub fn perform_os_paste(
 
     #[cfg(target_os = "windows")]
     {
-        if let Some(fg) = foreground {
-            let _ = inkant_os::windows_win32::restore_foreground_window(fg.native_handle);
-            std::thread::sleep(Duration::from_millis(45));
-        }
-        let chord = paste_chord_for("windows", app_kind, false);
+        let focus_ready = if let Some(fg) = foreground {
+            win32_clipboard::wait_for_foreground_window(
+                fg.native_handle,
+                Duration::from_millis(100),
+            )
+        } else {
+            true
+        };
+        let chord = if focus_ready {
+            paste_chord_for("windows", app_kind, false)
+        } else {
+            tracing::warn!(
+                "Target window did not regain foreground focus within 100ms; degrading to ClipboardOnlyFallback"
+            );
+            PasteChord::ClipboardOnlyFallback
+        };
         let delay = restore_delay_for(app_kind);
         let mut backend = win32_clipboard::Win32PasteBackend;
         execute_paste_transaction_with_delay(&mut backend, text, chord, delay)
@@ -102,6 +132,8 @@ pub fn perform_os_paste(
     #[cfg(target_os = "macos")]
     {
         let _ = foreground;
+        // Allow macOS WindowServer to complete focus handoff back to the previous app after hide().
+        std::thread::sleep(Duration::from_millis(60));
         let chord = paste_chord_for("macos", app_kind, false);
         let delay = restore_delay_for(app_kind);
         let mut backend = unix_clipboard::UnixPasteBackend::new(false);
@@ -144,8 +176,28 @@ mod win32_clipboard {
     use windows_sys::Win32::System::Memory::{
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     const CF_UNICODETEXT: u32 = 13;
+
+    /// Polls `GetForegroundWindow()` until `expected_hwnd` becomes foreground or `timeout` elapses.
+    pub fn wait_for_foreground_window(expected_hwnd: isize, timeout: Duration) -> bool {
+        if expected_hwnd == 0 {
+            return false;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            // SAFETY: Pure Win32 query taking no arguments.
+            let current = unsafe { GetForegroundWindow() as isize };
+            if current == expected_hwnd {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     struct ClipboardGuard;
 
@@ -238,8 +290,8 @@ mod win32_clipboard {
     }
 
     fn write_unicode_text(text: &str, exclude_history: bool) -> Result<u64, OsError> {
-        let _guard = ClipboardGuard::open()?;
-        // SAFETY: Clipboard is held open by `_guard`.
+        let guard = ClipboardGuard::open()?;
+        // SAFETY: Clipboard is held open by `guard`.
         if unsafe { EmptyClipboard() } == 0 {
             return Err(OsError::ClipboardWrite("EmptyClipboard failed".to_string()));
         }
@@ -264,6 +316,9 @@ mod win32_clipboard {
             }
         }
 
+        // Explicitly close clipboard BEFORE sampling `GetClipboardSequenceNumber()` so the
+        // sequence number reflects the final committed clipboard state.
+        drop(guard);
         Ok(inkant_os::windows_win32::clipboard_sequence_number())
     }
 
@@ -368,7 +423,12 @@ mod unix_clipboard {
         if text.is_empty() { None } else { Some(text) }
     }
 
-    fn run_write_cmd(bin: &str, args: &[&str], text: &str) -> bool {
+    /// Writes `text` to a clipboard CLI tool.
+    /// - For fast-exiting tools (`pbcopy`, `xsel`), waits for exit and reaps immediately.
+    /// - For selection-owner daemons (`wl-copy`, `xclip`) that intentionally stay alive after
+    ///   stdin closes, checks briefly (50ms) for immediate error exit and spawns a lightweight
+    ///   reaper thread so the child never stalls 400ms and never becomes a zombie process.
+    fn run_write_cmd(bin: &str, args: &[&str], text: &str, may_stay_resident: bool) -> bool {
         let Ok(mut child) = Command::new(bin)
             .args(args)
             .stdin(Stdio::piped())
@@ -378,20 +438,40 @@ mod unix_clipboard {
         else {
             return false;
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(text.as_bytes()).is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
         }
-        // Note: `wl-copy` / `xclip` may fork a daemon holding selection ownership;
-        // wait briefly for immediate exit without hanging forever.
-        let deadline = Instant::now() + Duration::from_millis(400);
+
+        let wait_window = if may_stay_resident {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(300)
+        };
+        let deadline = Instant::now() + wait_window;
         loop {
             match child.try_wait() {
                 Ok(Some(st)) => return st.success(),
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        return true;
+                        if may_stay_resident {
+                            // Selection daemon stays alive to serve X11/Wayland paste requests;
+                            // reap it asynchronously when another app takes ownership.
+                            let _ = std::thread::Builder::new()
+                                .name("inkant-clip-reaper".to_string())
+                                .spawn(move || {
+                                    let _ = child.wait();
+                                });
+                            return true;
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => return false,
             }
@@ -410,28 +490,29 @@ mod unix_clipboard {
         {
             return Some(text);
         }
-        if let Some(text) = run_read_cmd("xclip", &["-o", "-selection", "clipboard"]) {
+        if let Some(text) = run_read_cmd("xsel", &["--clipboard", "--output"]) {
             return Some(text);
         }
-        run_read_cmd("xsel", &["--clipboard", "--output"])
+        run_read_cmd("xclip", &["-o", "-selection", "clipboard"])
     }
 
     fn write_platform_clipboard(is_wayland: bool, text: &str) -> Result<(), OsError> {
         #[cfg(target_os = "macos")]
         {
             let _ = is_wayland;
-            if run_write_cmd("pbcopy", &[], text) {
+            if run_write_cmd("pbcopy", &[], text, false) {
                 return Ok(());
             }
             Err(OsError::ClipboardWrite("pbcopy failed".to_string()))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            if is_wayland && run_write_cmd("wl-copy", &[], text) {
+            if is_wayland && run_write_cmd("wl-copy", &[], text, true) {
                 return Ok(());
             }
-            if run_write_cmd("xclip", &["-selection", "clipboard", "-in"], text)
-                || run_write_cmd("xsel", &["--clipboard", "--input"], text)
+            // Prefer `xsel -b -i` on X11: forks cleanly & exits immediately (zero 400ms stall).
+            if run_write_cmd("xsel", &["-b", "-i"], text, false)
+                || run_write_cmd("xclip", &["-selection", "clipboard", "-in"], text, true)
             {
                 return Ok(());
             }
@@ -443,7 +524,7 @@ mod unix_clipboard {
                 return Ok(());
             }
             Err(OsError::ClipboardWrite(
-                "no working clipboard utility found (install wl-copy, xclip, or xsel)".to_string(),
+                "no working clipboard utility found (install wl-copy, xsel, or xclip)".to_string(),
             ))
         }
     }

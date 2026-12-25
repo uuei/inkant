@@ -1,12 +1,16 @@
 //! Official `rmcp` 3.17 local MCP Server for Inkant:
 //! - Resident shared `Arc<McpState>` engine:
-//!   * In-memory `VaultSnapshot` (`Vec<PromptDoc>` + O(1) ID index + resident `SearchEngine`)
-//!   * Persistent SQLite WAL shadow cache connection (`Arc<Mutex<Option<Connection>>>`)
-//!   * Background `VaultWatcher` incremental sync (only refreshes on external disk changes)
-//!   * Non-blocking fire-and-forget usage recording channel (`tokio::sync::mpsc::unbounded_channel`)
+//!   * Immutable in-memory `VaultSnapshot` (`Vec<PromptDoc>` + O(1) ID indices)
+//!   * Separate resident `RwLock<SearchEngine>` with O(1) `upsert_doc` & `record_local_use`
+//!   * Persistent SQLite WAL read-write background worker (initial `sync_index` on boot +
+//!     non-blocking fire-and-forget `record_use` over `tokio::sync::mpsc::unbounded_channel`)
+//!   * Dedicated persistent read-only WAL SQLite connection for `search_fts5` multi-word body
+//!     recall inside `spawn_blocking` (zero O(N) `to_lowercase()` scans, zero Tokio worker blocking)
+//!   * Zero-polling blocking `VaultWatcher` thread (`recv_events_blocking`) paired with Blake3
+//!     `SelfWriteFilter` & `vault_write_lock` serialization (eliminating stale-snapshot & TOCTOU races)
 //! - `stdio` transport (`serve_stdio`) for Claude Code / Cursor / Antigravity / Cherry Studio
 //! - Hardened loopback-only (`127.0.0.1` / `[::1]`) Streamable HTTP transport:
-//!   * Strict `Host` & `Origin` loopback validation (DNS Rebinding & CSRF protection -> 403)
+//!   * Strict `Host` & `Origin` loopback validation (`get_all`, rejecting multi-Origin & DNS Rebinding -> 403)
 //!   * Mandatory >=32-byte constant-time Bearer token auth (401)
 //!   * 1 MiB request body limit (413)
 //! - Exposes Prompts (`prompts/list`, `prompts/get`), Tools (`search_prompts`, `load_skill`,
@@ -14,6 +18,8 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,12 +32,12 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use inkant_core::watcher::VaultWatcher;
+use inkant_core::watcher::{VaultEvent, VaultWatcher};
 use inkant_core::{
-    AssetFrontmatter, AssetKind, PromptDoc, load_vault, open_shadow_cache, record_asset_usage,
-    validate_asset_id, write_atomic_with_hash,
+    AssetFrontmatter, AssetKind, PromptDoc, SelfWriteFilter, load_vault, open_shadow_cache,
+    record_asset_usage, validate_asset_id,
 };
-use inkant_search::{SearchEngine, SearchHit, search_hot_path};
+use inkant_search::{SearchEngine, SearchHit, search_fts5, search_hot_path};
 use inkant_template::{RenderContext, render_fast};
 use rand::RngExt;
 use rmcp::model::{
@@ -47,10 +53,10 @@ use rmcp::transport::streamable_http_server::tower::{
     StreamableHttpServerConfig, StreamableHttpService,
 };
 use rmcp::{ErrorData as RmcpError, ServerHandler};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 pub use inkant_core::mcp_config::{McpClientTarget, generate_client_mcp_config};
 
@@ -181,7 +187,7 @@ static TOOL_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     vec![
         Tool::new(
             "search_prompts",
-            "Search the user's local Inkant prompt & skill vault (supports English, Chinese, and Pinyin initials).",
+            "Search the user's local Inkant prompt & skill vault (supports English, Chinese, Pinyin initials, and full-text FTS5).",
             Arc::new(search_schema),
         ),
         Tool::new(
@@ -255,30 +261,48 @@ pub fn search_prompts_tool(docs: &[PromptDoc], query: &str, limit: usize) -> ser
     serde_json::json!({ "hits": hits })
 }
 
-/// Immutable in-memory snapshot of the vault documents, O(1) ID lookup maps,
-/// and pre-warmed hot search index.
+/// Immutable in-memory snapshot of the vault documents and O(1) ID lookup maps.
 #[derive(Debug)]
 struct VaultSnapshot {
     docs: Vec<PromptDoc>,
     by_id: HashMap<String, usize>,
     by_id_lower: HashMap<String, usize>,
-    search: SearchEngine,
 }
 
 impl VaultSnapshot {
-    fn from_docs(docs: Vec<PromptDoc>) -> Self {
+    fn from_docs(mut docs: Vec<PromptDoc>) -> Self {
+        docs.sort_by(|a, b| a.frontmatter.id.cmp(&b.frontmatter.id));
         let mut by_id = HashMap::with_capacity(docs.len());
         let mut by_id_lower = HashMap::with_capacity(docs.len());
         for (idx, doc) in docs.iter().enumerate() {
             by_id.insert(doc.frontmatter.id.clone(), idx);
             by_id_lower.insert(doc.frontmatter.id.to_ascii_lowercase(), idx);
         }
-        let search = SearchEngine::from_docs(&docs);
         Self {
             docs,
             by_id,
             by_id_lower,
-            search,
+        }
+    }
+
+    /// Builds a new snapshot with `doc` inserted in sorted position without rebuilding `SearchEngine`.
+    fn with_inserted(&self, doc: PromptDoc) -> Self {
+        let mut docs = self.docs.clone();
+        let insert_pos = docs
+            .binary_search_by(|d| d.frontmatter.id.cmp(&doc.frontmatter.id))
+            .unwrap_or_else(|pos| pos);
+        docs.insert(insert_pos, doc);
+
+        let mut by_id = HashMap::with_capacity(docs.len());
+        let mut by_id_lower = HashMap::with_capacity(docs.len());
+        for (idx, d) in docs.iter().enumerate() {
+            by_id.insert(d.frontmatter.id.clone(), idx);
+            by_id_lower.insert(d.frontmatter.id.to_ascii_lowercase(), idx);
+        }
+        Self {
+            docs,
+            by_id,
+            by_id_lower,
         }
     }
 
@@ -290,41 +314,6 @@ impl VaultSnapshot {
     #[inline]
     fn contains_id_ci(&self, id: &str) -> bool {
         self.by_id_lower.contains_key(&id.to_ascii_lowercase())
-    }
-
-    fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
-        let mut hits = self.search.search_hot_path(query, limit);
-        let trimmed = query.trim();
-        if hits.len() < limit && !trimmed.is_empty() {
-            let needle = trimmed.to_lowercase();
-            let remaining = limit - hits.len();
-            let mut extra = Vec::with_capacity(remaining);
-            {
-                let seen: HashSet<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-                for doc in &self.docs {
-                    if extra.len() >= remaining {
-                        break;
-                    }
-                    if seen.contains(doc.frontmatter.id.as_str()) {
-                        continue;
-                    }
-                    if doc.body.to_lowercase().contains(&needle) {
-                        extra.push(SearchHit {
-                            id: doc.frontmatter.id.clone(),
-                            title: doc.frontmatter.title.clone(),
-                            alias: doc.frontmatter.alias.clone(),
-                            kind: doc.frontmatter.kind,
-                            tags: doc.frontmatter.tags.clone(),
-                            score: 1_000,
-                            title_highlights: Vec::new(),
-                            matched_fulltext: true,
-                        });
-                    }
-                }
-            }
-            hits.extend(extra);
-        }
-        hits
     }
 
     fn render_prompt_fast(
@@ -346,19 +335,49 @@ impl VaultSnapshot {
     }
 }
 
+fn normalize_watch_path(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn open_readonly_wal_connection(db_path: &Path) -> Option<Connection> {
+    if !db_path.exists() {
+        return None;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(5000));
+    let _ = conn.pragma_update(None, "mmap_size", 67_108_864i64);
+    Some(conn)
+}
+
 enum BgDbOp {
+    InitialSync,
     RecordUse(String),
-    UpsertDoc(Box<PromptDoc>),
-    SyncDocs(Vec<PromptDoc>),
 }
 
 /// Shared resident state for [`InkantMcpServer`] across stdio & multi-session Streamable HTTP.
+///
+/// Strict lock acquisition order: `vault_write_lock` -> `db` -> `search` -> `snapshot`.
+/// Leaf locks (`self_writes`, `read_db`, `usage_tx`) never nest any other lock.
 pub struct McpState {
     vault_dir: PathBuf,
+    vault_write_lock: Mutex<()>,
     snapshot: RwLock<Arc<VaultSnapshot>>,
+    search: RwLock<SearchEngine>,
+    self_writes: Mutex<SelfWriteFilter>,
     db: Arc<Mutex<Option<Connection>>>,
-    watcher: Mutex<Option<VaultWatcher>>,
+    read_db: Arc<Mutex<Option<Connection>>>,
     usage_tx: Mutex<Option<mpsc::UnboundedSender<BgDbOp>>>,
+    db_ready: Arc<AtomicBool>,
+    db_ready_notify: Arc<Notify>,
     bg_started: AtomicBool,
 }
 
@@ -367,6 +386,7 @@ impl std::fmt::Debug for McpState {
         f.debug_struct("McpState")
             .field("vault_dir", &self.vault_dir)
             .field("bg_started", &self.bg_started.load(Ordering::Relaxed))
+            .field("db_ready", &self.db_ready.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -375,22 +395,32 @@ impl McpState {
     /// Creates a new shared resident MCP state preloaded from `vault_dir`.
     pub fn new(vault_dir: PathBuf) -> Arc<Self> {
         let docs = load_vault(&vault_dir).unwrap_or_default();
+        let search = SearchEngine::from_docs(&docs);
         let snapshot = Arc::new(VaultSnapshot::from_docs(docs));
         let state = Arc::new(Self {
             vault_dir,
+            vault_write_lock: Mutex::new(()),
             snapshot: RwLock::new(snapshot),
+            search: RwLock::new(search),
+            self_writes: Mutex::new(SelfWriteFilter::default()),
             db: Arc::new(Mutex::new(None)),
-            watcher: Mutex::new(None),
+            read_db: Arc::new(Mutex::new(None)),
             usage_tx: Mutex::new(None),
+            db_ready: Arc::new(AtomicBool::new(false)),
+            db_ready_notify: Arc::new(Notify::new()),
             bg_started: AtomicBool::new(false),
         });
         state.ensure_background_workers();
         state
     }
 
-    /// Starts the persistent SQLite WAL writer task and background `VaultWatcher` sync loop
-    /// once a Tokio runtime is available. Uses `Weak<McpState>` for the watcher loop so dropping
-    /// the last `InkantMcpServer` cleanly shuts down all background tasks.
+    fn db_path(&self) -> PathBuf {
+        self.vault_dir.join(".inkant").join("cache.db")
+    }
+
+    /// Starts the persistent SQLite WAL background worker (immediately enqueuing an incremental
+    /// `InitialSync` so `assets` & `assets_fts` are ready before any `RecordUse`) and a
+    /// zero-polling blocking `VaultWatcher` thread (`recv_events_blocking`).
     fn ensure_background_workers(self: &Arc<Self>) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -404,141 +434,400 @@ impl McpState {
         }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<BgDbOp>();
+        let _ = tx.send(BgDbOp::InitialSync);
         *self.usage_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
 
-        // 1. Single persistent SQLite WAL background worker (zero RPC hot-path blocking).
-        let db_arc = Arc::clone(&self.db);
-        let db_path = self.vault_dir.join(".inkant").join("cache.db");
+        // 1. Single persistent SQLite WAL background writer (strictly FIFO: InitialSync runs first).
+        let weak_db_state = Arc::downgrade(self);
         handle.spawn_blocking(move || {
-            let mut db_search = SearchEngine::default();
             while let Some(op) = rx.blocking_recv() {
-                let mut guard = db_arc.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none() {
-                    match open_shadow_cache(&db_path) {
-                        Ok(conn) => *guard = Some(conn),
-                        Err(err) => {
-                            tracing::warn!("MCP shadow cache open failed: {err}");
-                            continue;
-                        }
-                    }
-                }
-                let Some(conn) = guard.as_mut() else {
-                    continue;
-                };
-                match op {
-                    BgDbOp::RecordUse(id) => {
-                        if let Err(err) = record_asset_usage(conn, &id) {
-                            tracing::debug!("MCP record_asset_usage failed for `{id}`: {err}");
-                        }
-                    }
-                    BgDbOp::UpsertDoc(doc) => {
-                        if let Err(err) = db_search.upsert_doc(conn, &doc) {
-                            tracing::warn!(
-                                "MCP SQLite upsert_doc failed for `{}`: {err}",
-                                doc.frontmatter.id
-                            );
-                        }
-                    }
-                    BgDbOp::SyncDocs(docs) => {
-                        if let Err(err) = db_search.sync_index(conn, &docs) {
-                            tracing::warn!("MCP SQLite sync_index failed: {err}");
-                        }
-                    }
-                }
-            }
-        });
-
-        // 2. Background VaultWatcher incremental sync task (only reloads on external disk changes).
-        let weak = Arc::downgrade(self);
-        handle.spawn(async move {
-            let vault_dir = match weak.upgrade() {
-                Some(s) => s.vault_dir.clone(),
-                None => return,
-            };
-            if vault_dir.exists() {
-                let dir_clone = vault_dir.clone();
-                let started = tokio::task::spawn_blocking(move || {
-                    VaultWatcher::start(&dir_clone, Duration::from_millis(80))
-                })
-                .await;
-                if let Ok(Ok(watcher)) = started
-                    && let Some(state) = weak.upgrade()
-                {
-                    *state.watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(watcher);
-                }
-            }
-
-            let mut interval = tokio::time::interval(Duration::from_millis(120));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let Some(state) = weak.upgrade() else {
+                let Some(state) = weak_db_state.upgrade() else {
                     break;
                 };
-                let has_changes = {
-                    let guard = state.watcher.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.as_ref().is_some_and(|w| !w.drain_events().is_empty())
-                };
-                if !has_changes {
-                    continue;
-                }
-                let dir = state.vault_dir.clone();
-                let reloaded = tokio::task::spawn_blocking(move || load_vault(&dir)).await;
-                if let Ok(Ok(docs)) = reloaded {
-                    let docs_for_db = docs.clone();
-                    let next_snap = Arc::new(VaultSnapshot::from_docs(docs));
-                    *state.snapshot.write().unwrap_or_else(|e| e.into_inner()) = next_snap;
-                    state.enqueue_db_op(BgDbOp::SyncDocs(docs_for_db));
+                match op {
+                    BgDbOp::InitialSync => {
+                        state.run_initial_db_sync();
+                    }
+                    BgDbOp::RecordUse(id) => {
+                        state.apply_record_use_blocking(&id);
+                    }
                 }
             }
         });
+
+        // 2. Zero-polling blocking VaultWatcher thread (wakes only on OS filesystem events).
+        let weak_watch_state = Arc::downgrade(self);
+        let watch_dir = self.vault_dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("inkant-mcp-watcher".to_string())
+            .spawn(move || {
+                if !watch_dir.exists() {
+                    return;
+                }
+                let Ok(watcher) = VaultWatcher::start(&watch_dir, Duration::from_millis(80)) else {
+                    return;
+                };
+                while let Some(events) = watcher.recv_events_blocking() {
+                    let Some(state) = weak_watch_state.upgrade() else {
+                        break;
+                    };
+                    if !state.has_external_watch_events(&events) {
+                        continue;
+                    }
+                    state.sync_from_disk_blocking();
+                }
+            });
+    }
+
+    fn run_initial_db_sync(&self) {
+        let _write_guard = self
+            .vault_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let db_path = self.db_path();
+        let docs = self.snapshot().docs.clone();
+        let mut synced_engine = SearchEngine::default();
+        let ok = {
+            let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if db_guard.is_none() {
+                match open_shadow_cache(&db_path) {
+                    Ok(conn) => *db_guard = Some(conn),
+                    Err(err) => {
+                        tracing::warn!("MCP shadow cache open failed: {err}");
+                        self.db_ready_notify.notify_waiters();
+                        return;
+                    }
+                }
+            }
+            if let Some(conn) = db_guard.as_mut() {
+                match synced_engine.sync_index(conn, &docs) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!("MCP initial sync_index failed: {err}");
+                        false
+                    }
+                }
+            } else {
+                false
+            }
+        };
+        if ok {
+            *self.search.write().unwrap_or_else(|e| e.into_inner()) = synced_engine;
+            self.db_ready.store(true, Ordering::Release);
+        }
+        self.db_ready_notify.notify_waiters();
+    }
+
+    fn apply_record_use_blocking(&self, asset_id: &str) {
+        let db_path = self.db_path();
+        let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        if db_guard.is_none() {
+            match open_shadow_cache(&db_path) {
+                Ok(conn) => *db_guard = Some(conn),
+                Err(err) => {
+                    tracing::warn!("MCP shadow cache open failed during record_use: {err}");
+                    return;
+                }
+            }
+        }
+        if let Some(conn) = db_guard.as_mut()
+            && let Err(err) = record_asset_usage(conn, asset_id)
+        {
+            tracing::debug!("MCP record_asset_usage failed for `{asset_id}`: {err}");
+        }
+        let mut search = self.search.write().unwrap_or_else(|e| e.into_inner());
+        search.record_local_use(asset_id);
+    }
+
+    fn has_external_watch_events(&self, events: &[VaultEvent]) -> bool {
+        let filter_empty = {
+            let mut guard = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            guard.is_empty()
+        };
+        if filter_empty {
+            return !events.is_empty();
+        }
+        for ev in events {
+            match ev {
+                VaultEvent::Rescan | VaultEvent::Removed(_) => return true,
+                VaultEvent::Modified(path) => {
+                    let Ok(bytes) = fs::read(path) else {
+                        return true;
+                    };
+                    let hash = blake3::hash(&bytes).to_hex().to_string();
+                    let norm = normalize_watch_path(path);
+                    let canon = normalize_watch_path(
+                        &fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
+                    );
+                    let ignored = {
+                        let mut guard = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.should_ignore_any(&[&canon, &norm], &hash)
+                    };
+                    if !ignored {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn sync_from_disk_blocking(&self) {
+        let _write_guard = self
+            .vault_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(docs) = load_vault(&self.vault_dir) else {
+            return;
+        };
+        let next_snap = Arc::new(VaultSnapshot::from_docs(docs.clone()));
+        let db_path = self.db_path();
+        {
+            let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if db_guard.is_none()
+                && let Ok(conn) = open_shadow_cache(&db_path)
+            {
+                *db_guard = Some(conn);
+            }
+            if let Some(conn) = db_guard.as_mut() {
+                let mut search = self.search.write().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = search.sync_index(conn, &docs) {
+                    tracing::warn!("MCP watcher sync_index failed: {err}");
+                } else {
+                    self.db_ready.store(true, Ordering::Release);
+                    self.db_ready_notify.notify_waiters();
+                }
+            } else {
+                *self.search.write().unwrap_or_else(|e| e.into_inner()) =
+                    SearchEngine::from_docs(&docs);
+            }
+        }
+        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = next_snap;
     }
 
     fn snapshot(&self) -> Arc<VaultSnapshot> {
         Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn enqueue_db_op(&self, op: BgDbOp) {
+    fn record_usage_async(self: &Arc<Self>, asset_id: &str) {
+        self.ensure_background_workers();
         if let Some(tx) = self
             .usage_tx
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let _ = tx.send(op);
+            let _ = tx.send(BgDbOp::RecordUse(asset_id.to_string()));
         }
     }
 
-    fn record_usage_async(self: &Arc<Self>, asset_id: &str) {
-        self.ensure_background_workers();
-        self.enqueue_db_op(BgDbOp::RecordUse(asset_id.to_string()));
+    /// Hybrid MCP search:
+    /// 1. Sub-millisecond in-memory hot index (`alias` / Pinyin initials / `nucleo` / tags)
+    /// 2. When `hits.len() < limit`, supplements with persistent read-only WAL SQLite FTS5
+    ///    (`search_fts5`) inside `tokio::task::spawn_blocking` (zero O(N) body scan, zero async stall).
+    async fn search_hybrid_async(self: &Arc<Self>, query: &str, limit: usize) -> Vec<SearchHit> {
+        let mut hits = {
+            let search = self.search.read().unwrap_or_else(|e| e.into_inner());
+            search.search_hot_path(query, limit)
+        };
+        let trimmed = query.trim();
+        if hits.len() >= limit || trimmed.is_empty() {
+            return hits;
+        }
+
+        // If hot index yielded zero matches on a cold vault whose initial FTS5 sync is still
+        // finishing, wait briefly for the initial sync to complete so multi-word body queries
+        // get deterministic 100% recall.
+        if hits.is_empty() && !self.db_ready.load(Ordering::Acquire) {
+            let notified = self.db_ready_notify.notified();
+            if !self.db_ready.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+            }
+        }
+
+        if !self.db_ready.load(Ordering::Acquire) {
+            return hits;
+        }
+
+        let read_db = Arc::clone(&self.read_db);
+        let db_path = self.db_path();
+        let query_owned = trimmed.to_string();
+        let fts_hits = tokio::task::spawn_blocking(move || {
+            let mut guard = read_db.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = open_readonly_wal_connection(&db_path);
+            }
+            let Some(conn) = guard.as_ref() else {
+                return Vec::new();
+            };
+            search_fts5(conn, &query_owned, limit).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+
+        if fts_hits.is_empty() {
+            return hits;
+        }
+
+        let snapshot = self.snapshot();
+        let remaining = limit - hits.len();
+        let mut extra = Vec::with_capacity(remaining);
+        {
+            let seen: HashSet<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+            for (rank, fhit) in fts_hits.iter().enumerate() {
+                if extra.len() >= remaining {
+                    break;
+                }
+                if seen.contains(fhit.id.as_str()) {
+                    continue;
+                }
+                if let Some(doc) = snapshot.get(&fhit.id) {
+                    extra.push(SearchHit {
+                        id: doc.frontmatter.id.clone(),
+                        title: doc.frontmatter.title.clone(),
+                        alias: doc.frontmatter.alias.clone(),
+                        kind: doc.frontmatter.kind,
+                        tags: doc.frontmatter.tags.clone(),
+                        score: 2_000u32.saturating_sub((rank as u32) * 20),
+                        title_highlights: Vec::new(),
+                        matched_fulltext: true,
+                    });
+                }
+            }
+        }
+        hits.extend(extra);
+        hits
     }
 
-    fn insert_doc_into_snapshot(&self, doc: PromptDoc) {
-        let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
-        let mut docs = guard.docs.clone();
-        docs.push(doc);
-        docs.sort_by(|a, b| a.frontmatter.id.cmp(&b.frontmatter.id));
-        *guard = Arc::new(VaultSnapshot::from_docs(docs));
-    }
-
-    fn write_tracked(
+    /// Serialized, TOCTOU-free, non-overwriting `capture_prompt` implementation:
+    /// - Holds `vault_write_lock` across ID check, `create_new(true)` exclusive file creation,
+    ///   O(1) snapshot construction/swap, and O(1) SQLite + `SearchEngine` upsert.
+    fn capture_prompt_blocking(
         &self,
-        target: &Path,
-        content: &str,
-        hash: String,
-    ) -> Result<String, McpError> {
-        let watcher_guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(watcher) = watcher_guard.as_ref() {
-            Ok(watcher.write_atomic_tracked(target, content)?)
-        } else {
-            Ok(write_atomic_with_hash(target, content, hash)?)
+        raw_id: &str,
+        title: &str,
+        body: &str,
+        alias: Option<String>,
+        tags: Vec<String>,
+    ) -> Result<PathBuf, RmcpError> {
+        let _write_guard = self
+            .vault_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let old_snap = self.snapshot();
+        if old_snap.contains_id_ci(raw_id) {
+            return Err(RmcpError::invalid_params(
+                format!(
+                    "asset `{raw_id}` already exists; capture_prompt refuses to overwrite existing assets"
+                ),
+                None,
+            ));
         }
+
+        let dest = self.vault_dir.join(format!("{raw_id}.md"));
+        let mut doc = PromptDoc {
+            frontmatter: AssetFrontmatter {
+                id: raw_id.to_string(),
+                title: title.to_string(),
+                alias,
+                kind: AssetKind::Prompt,
+                tags,
+                description: None,
+                variables: Vec::new(),
+            },
+            body: body.to_string(),
+            path: dest.clone(),
+            content_hash: String::new(),
+        };
+        let md = doc
+            .to_markdown()
+            .map_err(|e| RmcpError::internal_error(e.to_string(), None))?;
+        let hash = blake3::hash(md.as_bytes()).to_hex().to_string();
+
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| RmcpError::internal_error(e.to_string(), None))?;
+        }
+
+        let norm_dest = normalize_watch_path(&dest);
+        let canon_dest = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|p| normalize_watch_path(&p).join(dest.file_name().unwrap_or_default()));
+
+        {
+            let mut filter = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            filter.record(norm_dest.clone(), hash.clone());
+            if let Some(ref c) = canon_dest
+                && c != &norm_dest
+            {
+                filter.record(c.clone(), hash.clone());
+            }
+        }
+
+        // Atomic OS-level non-overwriting file creation (`O_CREAT | O_EXCL`): impossible to clobber.
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)?;
+            file.write_all(md.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let mut filter = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            filter.remove(&norm_dest);
+            if let Some(ref c) = canon_dest {
+                filter.remove(c);
+            }
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(RmcpError::invalid_params(
+                    format!(
+                        "target file `{}` already exists; capture_prompt refuses to overwrite existing files",
+                        dest.display()
+                    ),
+                    None,
+                ));
+            }
+            return Err(RmcpError::internal_error(err.to_string(), None));
+        }
+
+        doc.content_hash = hash;
+
+        // O(1) incremental SQLite + SearchEngine hot-index update (never calls `from_docs`).
+        let db_path = self.db_path();
+        {
+            let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if db_guard.is_none()
+                && let Ok(conn) = open_shadow_cache(&db_path)
+            {
+                *db_guard = Some(conn);
+            }
+            if let Some(conn) = db_guard.as_mut() {
+                let mut search = self.search.write().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = search.upsert_doc(conn, &doc) {
+                    tracing::warn!(
+                        "MCP capture_prompt upsert_doc failed for `{}`: {err}",
+                        doc.frontmatter.id
+                    );
+                }
+            }
+        }
+
+        // Build new immutable snapshot OUTSIDE `snapshot.write()`, then swap Arc atomically.
+        let next_snap = Arc::new(old_snap.with_inserted(doc));
+        *self.snapshot.write().unwrap_or_else(|e| e.into_inner()) = next_snap;
+
+        Ok(dest)
     }
 }
 
 /// Live `rmcp 3.17` MCP Server backed by a resident [`McpState`] snapshot,
-/// pre-warmed hot search index, background `VaultWatcher`, and persistent SQLite WAL cache.
+/// pre-warmed hot search index, zero-polling `VaultWatcher`, and persistent SQLite WAL cache.
 #[derive(Debug, Clone)]
 pub struct InkantMcpServer {
     state: Arc<McpState>,
@@ -691,8 +980,7 @@ impl ServerHandler for InkantMcpServer {
                     .and_then(|v| v.as_u64())
                     .map(|n| n.clamp(1, 50) as usize)
                     .unwrap_or(10);
-                let snapshot = self.state.snapshot();
-                let hits = snapshot.search(query, limit);
+                let hits = self.state.search_hybrid_async(query, limit).await;
                 let block = ContentBlock::json(serde_json::json!({ "hits": hits }))?;
                 Ok(CallToolResult::success(vec![block]).into())
             }
@@ -765,19 +1053,6 @@ impl ServerHandler for InkantMcpServer {
                     ));
                 }
 
-                // Refuse silently overwriting an existing asset (case-insensitive) in memory or on disk.
-                {
-                    let snapshot = self.state.snapshot();
-                    if snapshot.contains_id_ci(raw_id) {
-                        return Err(RmcpError::invalid_params(
-                            format!(
-                                "asset `{raw_id}` already exists; capture_prompt refuses to overwrite existing assets"
-                            ),
-                            None,
-                        ));
-                    }
-                }
-
                 let alias = args
                     .get("alias")
                     .and_then(|v| v.as_str())
@@ -794,52 +1069,17 @@ impl ServerHandler for InkantMcpServer {
                     })
                     .unwrap_or_default();
 
-                let dest = self.state.vault_dir.join(format!("{raw_id}.md"));
-                let mut doc = PromptDoc {
-                    frontmatter: AssetFrontmatter {
-                        id: raw_id.to_string(),
-                        title: title.to_string(),
-                        alias,
-                        kind: AssetKind::Prompt,
-                        tags,
-                        description: None,
-                        variables: Vec::new(),
-                    },
-                    body: body.to_string(),
-                    path: dest.clone(),
-                    content_hash: String::new(),
-                };
-                let md = doc
-                    .to_markdown()
-                    .map_err(|e| RmcpError::internal_error(e.to_string(), None))?;
-                let hash = blake3::hash(md.as_bytes()).to_hex().to_string();
-
-                let state_for_write = Arc::clone(&self.state);
-                let dest_for_write = dest.clone();
-                let md_for_write = md;
-                let hash_for_write = hash;
-                let written_hash = tokio::task::spawn_blocking(move || -> Result<String, RmcpError> {
-                    if dest_for_write.exists() {
-                        return Err(RmcpError::invalid_params(
-                            format!(
-                                "target file `{}` already exists; capture_prompt refuses to overwrite existing files",
-                                dest_for_write.display()
-                            ),
-                            None,
-                        ));
-                    }
-                    state_for_write
-                        .write_tracked(&dest_for_write, &md_for_write, hash_for_write)
-                        .map_err(|e| RmcpError::internal_error(e.to_string(), None))
+                let state = Arc::clone(&self.state);
+                let id_owned = raw_id.to_string();
+                let title_owned = title.to_string();
+                let body_owned = body.to_string();
+                let dest = tokio::task::spawn_blocking(move || {
+                    state.capture_prompt_blocking(&id_owned, &title_owned, &body_owned, alias, tags)
                 })
                 .await
-                .map_err(|e| RmcpError::internal_error(format!("capture task failed: {e}"), None))??;
-
-                doc.content_hash = written_hash;
-                let doc_for_db = doc.clone();
-                self.state.insert_doc_into_snapshot(doc);
-                self.state
-                    .enqueue_db_op(BgDbOp::UpsertDoc(Box::new(doc_for_db)));
+                .map_err(|e| {
+                    RmcpError::internal_error(format!("capture task failed: {e}"), None)
+                })??;
 
                 let block = ContentBlock::json(serde_json::json!({
                     "saved": true,
@@ -1001,7 +1241,7 @@ pub fn is_allowed_origin_header(raw: &str) -> bool {
 
 /// Builds an Axum router serving `rmcp` Streamable HTTP at `/mcp` protected by:
 /// - Mandatory >=32-byte Bearer Token verification (constant-time)
-/// - Strict loopback `Host` & `Origin` validation (403 on DNS Rebinding / CSRF)
+/// - Strict loopback `Host` & `Origin` validation (403 on DNS Rebinding / CSRF / duplicate headers)
 /// - 1 MiB request body limit (413)
 /// - Single shared `Arc<McpState>` reused across all HTTP sessions.
 pub fn build_http_router(vault_dir: PathBuf, bearer_token: String) -> Result<Router, McpError> {
@@ -1025,24 +1265,35 @@ async fn guard_http_request(
     req: Request,
     next: Next,
 ) -> Response {
-    // 1. Strict loopback Host header check (DNS rebinding defense).
-    let host_ok = if let Some(host_hdr) = req.headers().get(header::HOST) {
-        host_hdr.to_str().ok().is_some_and(is_allowed_host_header)
-    } else if let Some(authority) = req.uri().authority() {
-        is_allowed_host_header(authority.as_str())
-    } else {
-        false
+    // 1. Strict loopback Host header check (rejects non-loopback or duplicate Host headers).
+    let mut host_headers = req.headers().get_all(header::HOST).iter();
+    let host_ok = match (host_headers.next(), host_headers.next()) {
+        (Some(single), None) => single.to_str().ok().is_some_and(is_allowed_host_header),
+        (Some(_), Some(_)) => false,
+        (None, _) => req
+            .uri()
+            .authority()
+            .is_some_and(|a| is_allowed_host_header(a.as_str())),
     };
     if !host_ok {
         return (
             StatusCode::FORBIDDEN,
-            "Forbidden: Host header must be loopback (127.0.0.1, localhost, or [::1])",
+            "Forbidden: Host header must be a single loopback host (127.0.0.1, localhost, or [::1])",
         )
             .into_response();
     }
 
-    // 2. Strict loopback Origin check whenever Origin is present (CSRF / DNS rebinding defense).
-    if let Some(origin_hdr) = req.headers().get(header::ORIGIN) {
+    // 2. Strict loopback Origin check across ALL Origin headers (at most 1 allowed).
+    let mut origin_count = 0usize;
+    for origin_hdr in req.headers().get_all(header::ORIGIN) {
+        origin_count += 1;
+        if origin_count > 1 {
+            return (
+                StatusCode::FORBIDDEN,
+                "Forbidden: multiple Origin headers rejected by Inkant MCP",
+            )
+                .into_response();
+        }
         let origin_ok = origin_hdr
             .to_str()
             .ok()
@@ -1164,6 +1415,8 @@ pub fn server_banner() -> Cow<'static, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inkant_core::presets::seed_starter_vault;
+    use tempfile::tempdir;
 
     #[test]
     fn rejects_non_loopback_http_bind_and_generates_client_config() {
@@ -1212,7 +1465,6 @@ mod tests {
 
     #[test]
     fn validates_loopback_host_and_origin_headers_strictly() {
-        // Allowed Host values
         for good in [
             "127.0.0.1",
             "127.0.0.1:38421",
@@ -1228,7 +1480,6 @@ mod tests {
             );
         }
 
-        // Rejected Host values (DNS rebinding / non-loopback / malformed)
         for bad in [
             "",
             "evil.example",
@@ -1246,7 +1497,6 @@ mod tests {
             );
         }
 
-        // Allowed Origin values
         for good in [
             "http://127.0.0.1",
             "http://127.0.0.1:1420",
@@ -1259,7 +1509,6 @@ mod tests {
             );
         }
 
-        // Rejected Origin values
         for bad in [
             "",
             "null",
@@ -1275,5 +1524,42 @@ mod tests {
                 "expected rejected origin: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_capture_prompt_blocks_toctou_duplicate_overwrites() {
+        let dir = tempdir().expect("tempdir");
+        seed_starter_vault(dir.path()).expect("seed");
+        let state = McpState::new(dir.path().to_path_buf());
+
+        let mut handles = Vec::new();
+        for idx in 0..8 {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                let id = if idx % 2 == 0 {
+                    "race-card"
+                } else {
+                    "RACE-CARD"
+                };
+                st.capture_prompt_blocking(
+                    id,
+                    "Race Title",
+                    &format!("body-{idx}"),
+                    None,
+                    vec!["race".to_string()],
+                )
+            }));
+        }
+
+        let mut successes = 0usize;
+        for h in handles {
+            if h.join().expect("join").is_ok() {
+                successes += 1;
+            }
+        }
+        assert_eq!(
+            successes, 1,
+            "exactly one concurrent capture_prompt may succeed; all others must be rejected"
+        );
     }
 }

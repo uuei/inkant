@@ -84,6 +84,40 @@ function loadInitialPinnedProject(): PinnedGitProject {
   return DEFAULT_PINNED_GIT_PROJECTS[0];
 }
 
+function buildInitialVarValues(
+  summary: AssetSummary,
+  clipboard: string,
+  pinnedGit: PinnedGitProject,
+  readableUrl: string,
+): Record<string, string> {
+  let remembered: Record<string, string> = {};
+  try {
+    const raw = window.localStorage.getItem(LAST_VARS_STORAGE_KEY);
+    if (raw) remembered = JSON.parse(raw) as Record<string, string>;
+  } catch {
+    // ignore storage failure
+  }
+
+  const next: Record<string, string> = {};
+  for (const v of summary.resolved_variables) {
+    const storageKey = `${summary.doc.frontmatter.id}:${v.name}`;
+    if (v.source === "clipboard") {
+      next[v.name] = clipboard;
+    } else if (v.source === "git.diff") {
+      next[v.name] = pinnedGit.sampleDiff;
+    } else if (v.source === "url.readable" && readableUrl) {
+      next[v.name] = readableUrl;
+    } else if (Object.prototype.hasOwnProperty.call(remembered, storageKey)) {
+      next[v.name] = remembered[storageKey];
+    } else if (v.default) {
+      next[v.name] = v.default;
+    } else {
+      next[v.name] = "";
+    }
+  }
+  return next;
+}
+
 export function SpotlightView({
   assets,
   dark,
@@ -96,6 +130,7 @@ export function SpotlightView({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [varValues, setVarValues] = useState<Record<string, string>>({});
+  const [varsReadyForId, setVarsReadyForId] = useState<string | null>(null);
   const [clipboardText, setClipboardText] = useState("fn process(v: &mut Vec<u8>) { v.push(1); }");
   const [pinnedProject, setPinnedProject] = useState<PinnedGitProject>(loadInitialPinnedProject);
   const [customGitOpen, setCustomGitOpen] = useState(false);
@@ -119,53 +154,93 @@ export function SpotlightView({
 
   const { toast, showToast } = useTimedToast(2400);
 
-  // Monotonic request guards for race-free async operations
+  // Monotonic request guards & pending flags for race-free async operations
   const searchReqIdRef = useRef(0);
+  const searchPendingRef = useRef(false);
   const renderReqIdRef = useRef(0);
+  const renderPendingRef = useRef(false);
+  const renderResForIdRef = useRef<string | null>(null);
   const quickRunReqIdRef = useRef(0);
   const quickRunningRef = useRef(false);
+  const pastingRef = useRef(false);
   const lastRenderedIdRef = useRef<string | null>(null);
   const editedClipboardVarRef = useRef(false);
+  const wasHiddenOrResetRef = useRef(false);
+  const userPickedModelRef = useRef(false);
+
+  // Component-level IME refs so query/var updates NEVER reset active Chinese composition state
+  const winComposingRef = useRef(false);
+  const winLastCompositionEndRef = useRef(0);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const firstVarInputRef = useRef<HTMLElement | null>(null);
 
-  // Load model profiles once for Quick Run auto-selection
-  useEffect(() => {
-    let cancelled = false;
+  // Latest-state refs for stable callbacks & window event listeners
+  const assetsRef = useRef(assets);
+  assetsRef.current = assets;
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const varValuesRef = useRef(varValues);
+  varValuesRef.current = varValues;
+  const varsReadyForIdRef = useRef(varsReadyForId);
+  varsReadyForIdRef.current = varsReadyForId;
+  const clipboardTextRef = useRef(clipboardText);
+  clipboardTextRef.current = clipboardText;
+  const pinnedProjectRef = useRef(pinnedProject);
+  pinnedProjectRef.current = pinnedProject;
+  const readableUrlTextRef = useRef(readableUrlText);
+  readableUrlTextRef.current = readableUrlText;
+  const quickModelIdRef = useRef(quickModelId);
+  quickModelIdRef.current = quickModelId;
+  const quickRunResultRef = useRef(quickRunResult);
+  quickRunResultRef.current = quickRunResult;
+  const quickRunErrorRef = useRef(quickRunError);
+  quickRunErrorRef.current = quickRunError;
+
+  // Refresh model profiles (used on mount and whenever resident Spotlight is re-shown)
+  const refreshModels = useCallback(() => {
     void inkantApi
       .listModelProfiles()
       .then((list) => {
-        if (cancelled) return;
         setModels(list);
         if (isTauriRuntime()) {
+          const currentStatus = list.find((m) => m.profile.id === quickModelIdRef.current);
+          const currentReady = Boolean(currentStatus?.has_api_key);
           const cloudReady = list.find((m) => m.has_api_key && m.profile.provider !== "ollama");
           const anyReady = cloudReady ?? list.find((m) => m.has_api_key);
-          if (anyReady) setQuickModelId(anyReady.profile.id);
+          if (
+            anyReady &&
+            (!currentReady ||
+              (!userPickedModelRef.current &&
+                currentStatus?.profile.provider === "ollama" &&
+                cloudReady))
+          ) {
+            setQuickModelId(anyReady.profile.id);
+          }
         }
       })
       .catch(() => {
         // ignore non-critical profile preload failure
       });
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
   // Search assets with monotonic request ID guard
   useEffect(() => {
     const reqId = ++searchReqIdRef.current;
+    searchPendingRef.current = true;
     void inkantApi
       .searchAssets(query)
       .then((res) => {
         if (reqId !== searchReqIdRef.current) return;
+        searchPendingRef.current = false;
         setHits(res);
         setSelectedIndex(0);
         setSearchError(null);
       })
       .catch((err) => {
         if (reqId !== searchReqIdRef.current) return;
+        searchPendingRef.current = false;
         setHits([]);
         setSelectedIndex(0);
         setSearchError(String(err));
@@ -184,51 +259,105 @@ export function SpotlightView({
   }, [assets, activeHit, hasQuery, hits.length]);
 
   const activeId = activeSummary?.doc.frontmatter.id ?? null;
-
-  // Keep latest snapshots in refs so card-switch variable init only triggers on activeId change
   const activeSummaryRef = useRef(activeSummary);
   activeSummaryRef.current = activeSummary;
-  const clipboardTextRef = useRef(clipboardText);
-  clipboardTextRef.current = clipboardText;
-  const pinnedProjectRef = useRef(pinnedProject);
-  pinnedProjectRef.current = pinnedProject;
-  const readableUrlTextRef = useRef(readableUrlText);
-  readableUrlTextRef.current = readableUrlText;
 
-  // Sync real OS clipboard on mount & window focus without overwriting user edits
+  const syncClipboard = useCallback((forceOverwrite = false) => {
+    void inkantApi
+      .readClipboardText()
+      .then((text) => {
+        if (!text) return;
+        setClipboardText(text);
+        clipboardTextRef.current = text;
+        const summary = activeSummaryRef.current;
+        if (!summary || (!forceOverwrite && editedClipboardVarRef.current)) return;
+        const clipVars = summary.resolved_variables.filter((v) => v.source === "clipboard");
+        if (clipVars.length > 0) {
+          renderPendingRef.current = true;
+          setVarValues((prev) => {
+            const next = { ...prev };
+            for (const v of clipVars) {
+              next[v.name] = text;
+            }
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        // ignore clipboard permission errors
+      });
+  }, []);
+
+  const resetTransientSessionState = useCallback(() => {
+    editedClipboardVarRef.current = false;
+    wasHiddenOrResetRef.current = true;
+    quickRunReqIdRef.current += 1;
+    quickRunningRef.current = false;
+    setQuickRunning(false);
+    setQuickRunResult(null);
+    setQuickRunError(null);
+  }, []);
+
+  const hideSpotlightAndReset = useCallback(() => {
+    resetTransientSessionState();
+    void inkantApi.hideSpotlightWindow();
+  }, [resetTransientSessionState]);
+
+  const hideSpotlightAndResetRef = useRef(hideSpotlightAndReset);
+  hideSpotlightAndResetRef.current = hideSpotlightAndReset;
+
+  // Initial sync + resident window re-show handling ("spotlight-shown" & window focus)
   useEffect(() => {
-    let cancelled = false;
-    const syncClipboard = () => {
-      void inkantApi
-        .readClipboardText()
-        .then((text) => {
-          if (cancelled || !text) return;
-          setClipboardText(text);
-          clipboardTextRef.current = text;
-          const summary = activeSummaryRef.current;
-          if (!summary || editedClipboardVarRef.current) return;
-          const clipVars = summary.resolved_variables.filter((v) => v.source === "clipboard");
-          if (clipVars.length > 0) {
-            setVarValues((prev) => {
-              const next = { ...prev };
-              for (const v of clipVars) {
-                next[v.name] = text;
-              }
-              return next;
-            });
+    let disposed = false;
+    let unlistenShown: (() => void) | null = null;
+
+    syncClipboard(false);
+    refreshModels();
+
+    const onSpotlightReShown = (alwaysFocusSearch: boolean) => {
+      if (disposed) return;
+      const shouldResetFocus = alwaysFocusSearch || wasHiddenOrResetRef.current;
+      if (shouldResetFocus) {
+        wasHiddenOrResetRef.current = false;
+        editedClipboardVarRef.current = false;
+        setQuickRunResult(null);
+        setQuickRunError(null);
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      }
+      syncClipboard(shouldResetFocus);
+      refreshModels();
+    };
+
+    const onWindowFocus = () => {
+      onSpotlightReShown(false);
+    };
+
+    window.addEventListener("focus", onWindowFocus);
+
+    if (isTauriRuntime()) {
+      void import("@tauri-apps/api/event")
+        .then(async ({ listen }) => {
+          const un = await listen("spotlight-shown", () => {
+            onSpotlightReShown(true);
+          });
+          if (disposed) {
+            un();
+          } else {
+            unlistenShown = un;
           }
         })
         .catch(() => {
-          // ignore clipboard permission errors
+          // ignore if event bridge unavailable
         });
-    };
-    syncClipboard();
-    window.addEventListener("focus", syncClipboard);
+    }
+
     return () => {
-      cancelled = true;
-      window.removeEventListener("focus", syncClipboard);
+      disposed = true;
+      window.removeEventListener("focus", onWindowFocus);
+      unlistenShown?.();
     };
-  }, []);
+  }, [syncClipboard, refreshModels]);
 
   // Scroll selected search hit into view when navigating with keyboard arrows
   useEffect(() => {
@@ -249,44 +378,40 @@ export function SpotlightView({
 
     if (!summary) {
       setVarValues({});
+      setVarsReadyForId(null);
       setRenderRes(null);
       setRenderError(null);
       lastRenderedIdRef.current = null;
+      renderResForIdRef.current = null;
+      renderPendingRef.current = false;
       return;
     }
 
-    let remembered: Record<string, string> = {};
-    try {
-      const raw = window.localStorage.getItem(LAST_VARS_STORAGE_KEY);
-      if (raw) remembered = JSON.parse(raw) as Record<string, string>;
-    } catch {
-      // ignore storage failure
-    }
-
-    const next: Record<string, string> = {};
-    for (const v of summary.resolved_variables) {
-      const storageKey = `${summary.doc.frontmatter.id}:${v.name}`;
-      if (v.source === "clipboard") {
-        next[v.name] = clipboardTextRef.current;
-      } else if (v.source === "git.diff") {
-        next[v.name] = pinnedProjectRef.current.sampleDiff;
-      } else if (v.source === "url.readable" && readableUrlTextRef.current) {
-        next[v.name] = readableUrlTextRef.current;
-      } else if (Object.prototype.hasOwnProperty.call(remembered, storageKey)) {
-        next[v.name] = remembered[storageKey];
-      } else if (v.default) {
-        next[v.name] = v.default;
-      } else {
-        next[v.name] = "";
-      }
-    }
+    const next = buildInitialVarValues(
+      summary,
+      clipboardTextRef.current,
+      pinnedProjectRef.current,
+      readableUrlTextRef.current,
+    );
+    renderPendingRef.current = true;
     setVarValues(next);
+    setVarsReadyForId(summary.doc.frontmatter.id);
   }, [activeId]);
 
-  // Live render with 80ms debounce, monotonic reqId guard, and stale-preview clearing on error
+  // Live render: wait until varValues match activeSummary.id, then delay=0 on first frame & 80ms while typing
   useEffect(() => {
     if (!activeSummary) {
       renderReqIdRef.current += 1;
+      renderPendingRef.current = false;
+      renderResForIdRef.current = null;
+      setRenderRes(null);
+      setRenderError(null);
+      return;
+    }
+
+    if (varsReadyForId !== activeSummary.doc.frontmatter.id) {
+      renderPendingRef.current = true;
+      renderResForIdRef.current = null;
       setRenderRes(null);
       setRenderError(null);
       return;
@@ -295,16 +420,19 @@ export function SpotlightView({
     const cardChanged = lastRenderedIdRef.current !== activeSummary.doc.frontmatter.id;
     if (cardChanged) {
       lastRenderedIdRef.current = activeSummary.doc.frontmatter.id;
+      renderResForIdRef.current = null;
       setRenderRes(null);
       setRenderError(null);
     }
 
+    renderPendingRef.current = true;
     const delay = cardChanged ? 0 : RENDER_DEBOUNCE_MS;
     const reqId = ++renderReqIdRef.current;
+    const targetId = activeSummary.doc.frontmatter.id;
     const timer = window.setTimeout(() => {
       void inkantApi
         .renderPrompt({
-          id: activeSummary.doc.frontmatter.id,
+          id: targetId,
           body: activeSummary.doc.body,
           variables: varValues,
           clipboard: clipboardText,
@@ -313,11 +441,15 @@ export function SpotlightView({
         })
         .then((res) => {
           if (reqId !== renderReqIdRef.current) return;
+          renderPendingRef.current = false;
+          renderResForIdRef.current = targetId;
           setRenderRes(res);
           setRenderError(null);
         })
         .catch((err) => {
           if (reqId !== renderReqIdRef.current) return;
+          renderPendingRef.current = false;
+          renderResForIdRef.current = null;
           setRenderRes(null);
           setRenderError(String(err));
         });
@@ -326,12 +458,13 @@ export function SpotlightView({
     return () => {
       window.clearTimeout(timer);
     };
-  }, [activeSummary, varValues, clipboardText, pinnedProject, readableUrlText]);
+  }, [activeSummary, varValues, varsReadyForId, clipboardText, pinnedProject, readableUrlText]);
 
   const updateVar = useCallback((name: string, val: string, source?: string | null) => {
     if (source === "clipboard") {
       editedClipboardVarRef.current = true;
     }
+    renderPendingRef.current = true;
     setVarValues((prev) => ({ ...prev, [name]: val }));
     const summary = activeSummaryRef.current;
     if (summary && source !== "clipboard" && source !== "git.diff") {
@@ -364,6 +497,7 @@ export function SpotlightView({
           branch: info.branch || "HEAD",
           sampleDiff: info.diff_preview,
         };
+        renderPendingRef.current = true;
         setPinnedProject(updated);
         setCustomGitInput(info.repo_path);
         try {
@@ -417,17 +551,90 @@ export function SpotlightView({
     [urlInput, updateVar, showToast],
   );
 
+  // Flush latest search & render synchronously on demand so rapid `cr` -> `Enter`
+  // NEVER pastes raw unrendered `{{ var }}` template text or stale values.
+  const resolveLatestRender = useCallback(async (): Promise<{
+    summary: AssetSummary;
+    rendered: RenderResponse;
+  } | null> => {
+    let targetSummary = activeSummaryRef.current;
+    if (searchPendingRef.current) {
+      const freshHits = await inkantApi.searchAssets(queryRef.current);
+      if (queryRef.current.trim().length > 0 && freshHits.length === 0) {
+        return null;
+      }
+      targetSummary = freshHits[0]
+        ? (assetsRef.current.find((a) => a.doc.frontmatter.id === freshHits[0].id) ?? null)
+        : null;
+    }
+    if (!targetSummary) return null;
+
+    const targetId = targetSummary.doc.frontmatter.id;
+    const effectiveVars =
+      varsReadyForIdRef.current === targetId
+        ? varValuesRef.current
+        : buildInitialVarValues(
+            targetSummary,
+            clipboardTextRef.current,
+            pinnedProjectRef.current,
+            readableUrlTextRef.current,
+          );
+
+    const needsFlush =
+      renderPendingRef.current ||
+      !renderRes ||
+      renderResForIdRef.current !== targetId ||
+      Boolean(renderError);
+
+    if (!needsFlush && renderRes) {
+      return { summary: targetSummary, rendered: renderRes };
+    }
+
+    const reqId = ++renderReqIdRef.current;
+    const latest = await inkantApi.renderPrompt({
+      id: targetId,
+      body: targetSummary.doc.body,
+      variables: effectiveVars,
+      clipboard: clipboardTextRef.current,
+      pinnedGitProject: pinnedProjectRef.current,
+      readableUrlText: readableUrlTextRef.current,
+    });
+    if (reqId === renderReqIdRef.current) {
+      renderPendingRef.current = false;
+      renderResForIdRef.current = targetId;
+      setRenderRes(latest);
+      setRenderError(null);
+    }
+    return { summary: targetSummary, rendered: latest };
+  }, [renderError, renderRes]);
+
   const pasteRendered = useCallback(
     async (textOverride?: string, successToast?: string) => {
-      if (!activeSummary && !textOverride) return;
-      if (!textOverride && renderError) {
-        showToast("模板渲染存在语法错误，请先修正后再上屏", "error");
-        return;
-      }
-      const output = textOverride ?? renderRes?.rendered ?? activeSummary?.doc.body ?? "";
-      if (!output) return;
+      if (pastingRef.current) return;
+      pastingRef.current = true;
       try {
-        const result = await inkantApi.pasteAndHide(output, activeSummary?.doc.frontmatter.id);
+        let output = textOverride ?? "";
+        let targetAssetId: string | null = activeSummaryRef.current?.doc.frontmatter.id ?? null;
+
+        if (!textOverride) {
+          try {
+            const resolved = await resolveLatestRender();
+            if (!resolved) return;
+            output = resolved.rendered.rendered;
+            targetAssetId = resolved.summary.doc.frontmatter.id;
+          } catch (err) {
+            renderPendingRef.current = false;
+            renderResForIdRef.current = null;
+            setRenderRes(null);
+            setRenderError(String(err));
+            showToast("模板渲染存在语法错误，已中止上屏", "error");
+            return;
+          }
+        }
+
+        if (!output) return;
+        const result = await inkantApi.pasteAndHide(output, targetAssetId);
+        resetTransientSessionState();
         showToast(
           successToast ??
             (result.mode === "tauri"
@@ -437,16 +644,24 @@ export function SpotlightView({
         );
       } catch (err) {
         showToast(`上屏失败：${String(err)}`, "error");
+      } finally {
+        pastingRef.current = false;
       }
     },
-    [activeSummary, renderError, renderRes, showToast],
+    [resetTransientSessionState, resolveLatestRender, showToast],
   );
 
   const handleRedactAndPaste = useCallback(async () => {
-    const raw = quickRunResult?.text ?? renderRes?.rendered ?? activeSummary?.doc.body ?? "";
-    if (!raw || redacting) return;
+    if (redacting) return;
     setRedacting(true);
     try {
+      let raw = quickRunResult?.text ?? "";
+      if (!raw) {
+        const resolved = await resolveLatestRender();
+        if (!resolved) return;
+        raw = resolved.rendered.rendered;
+      }
+      if (!raw) return;
       const redacted = await inkantApi.redactSensitive(raw);
       await pasteRendered(redacted, "已自动脱敏为 [REDACTED:*] 并无损上屏");
     } catch (err) {
@@ -454,7 +669,7 @@ export function SpotlightView({
     } finally {
       setRedacting(false);
     }
-  }, [activeSummary, pasteRendered, quickRunResult, redacting, renderRes, showToast]);
+  }, [pasteRendered, quickRunResult, redacting, resolveLatestRender, showToast]);
 
   const triggerQuickRun = useCallback(async () => {
     if (quickRunningRef.current || !activeSummary) return;
@@ -463,16 +678,28 @@ export function SpotlightView({
     setQuickRunError(null);
     const reqId = ++quickRunReqIdRef.current;
     try {
+      const targetId = activeSummary.doc.frontmatter.id;
+      const effectiveVars =
+        varsReadyForIdRef.current === targetId
+          ? varValuesRef.current
+          : buildInitialVarValues(
+              activeSummary,
+              clipboardTextRef.current,
+              pinnedProjectRef.current,
+              readableUrlTextRef.current,
+            );
       // Ensure latest prompt is rendered even if invoked before 80ms debounce flushes
       const latest = await inkantApi.renderPrompt({
-        id: activeSummary.doc.frontmatter.id,
+        id: targetId,
         body: activeSummary.doc.body,
-        variables: varValues,
-        clipboard: clipboardText,
-        pinnedGitProject: pinnedProject,
-        readableUrlText,
+        variables: effectiveVars,
+        clipboard: clipboardTextRef.current,
+        pinnedGitProject: pinnedProjectRef.current,
+        readableUrlText: readableUrlTextRef.current,
       });
       if (reqId !== quickRunReqIdRef.current) return;
+      renderPendingRef.current = false;
+      renderResForIdRef.current = targetId;
       setRenderRes(latest);
       setRenderError(null);
 
@@ -489,47 +716,46 @@ export function SpotlightView({
         setQuickRunning(false);
       }
     }
-  }, [activeSummary, varValues, clipboardText, pinnedProject, readableUrlText, quickModelId]);
+  }, [activeSummary, quickModelId]);
 
-  // Window-level IME-safe shortcuts: 3-stage Esc fallback & Ctrl/Cmd+Enter quick run.
-  // Listening on window ensures Esc/Ctrl+Enter still work when focus drops to document.body
-  // (e.g. after clicking a button that becomes disabled while running).
+  const triggerQuickRunRef = useRef(triggerQuickRun);
+  triggerQuickRunRef.current = triggerQuickRun;
+
+  // Window-level IME-safe shortcuts: registered ONCE with `[]` deps and component-level refs
+  // so typing Chinese pinyin pre-edit updates NEVER tear down or reset IME guard state.
   useEffect(() => {
-    let composing = false;
-    let lastCompositionEnd = 0;
-
     const onCompStart = () => {
-      composing = true;
+      winComposingRef.current = true;
     };
     const onCompEnd = () => {
-      composing = false;
-      lastCompositionEnd = performance.now();
+      winComposingRef.current = false;
+      winLastCompositionEndRef.current = performance.now();
     };
     const onBlur = () => {
-      composing = false;
+      winComposingRef.current = false;
     };
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      const recentlyEnded = performance.now() - lastCompositionEnd < 60;
-      if (composing || e.isComposing || e.keyCode === 229 || recentlyEnded) {
+      const recentlyEnded = performance.now() - winLastCompositionEndRef.current < 60;
+      if (winComposingRef.current || e.isComposing || e.keyCode === 229 || recentlyEnded) {
         return;
       }
       if (e.key === "Escape") {
         e.preventDefault();
-        if (quickRunResult || quickRunError) {
+        if (quickRunResultRef.current || quickRunErrorRef.current) {
           setQuickRunResult(null);
           setQuickRunError(null);
           searchInputRef.current?.focus();
-        } else if (query.trim().length > 0) {
+        } else if (queryRef.current.trim().length > 0) {
           setQuery("");
           searchInputRef.current?.focus();
         } else {
-          void inkantApi.hideSpotlightWindow();
+          hideSpotlightAndResetRef.current();
         }
         return;
       }
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
-        void triggerQuickRun();
+        void triggerQuickRunRef.current();
       }
     };
 
@@ -543,7 +769,7 @@ export function SpotlightView({
       window.removeEventListener("blur", onBlur, true);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [query, quickRunError, quickRunResult, triggerQuickRun]);
+  }, []);
 
   // Search box IME-safe shortcuts: arrows, Enter, and Tab straight to first variable input
   const searchImeHandlers = useImeSafeHandlers(
@@ -560,7 +786,7 @@ export function SpotlightView({
           firstVarInputRef.current.focus();
         } else if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) {
           e.preventDefault();
-          if (activeSummary) {
+          if (activeSummary || searchPendingRef.current) {
             void pasteRendered(quickRunResult?.text);
           }
         }
@@ -1033,7 +1259,7 @@ export function SpotlightView({
                         backgroundColor: "var(--ink-editor-bg)",
                       }}
                     >
-                      {renderRes?.rendered ?? activeSummary.doc.body}
+                      {renderRes ? renderRes.rendered : "正在渲染实时预览..."}
                     </pre>
                   )}
                 </div>
@@ -1055,7 +1281,10 @@ export function SpotlightView({
                       <select
                         aria-label="原地直出模型"
                         value={quickModelId}
-                        onChange={(e) => setQuickModelId(e.target.value)}
+                        onChange={(e) => {
+                          userPickedModelRef.current = true;
+                          setQuickModelId(e.target.value);
+                        }}
                         className="rounded-md border bg-transparent px-1.5 py-0.5 text-[11px] outline-none"
                         style={{ borderColor: "var(--ink-border)" }}
                       >

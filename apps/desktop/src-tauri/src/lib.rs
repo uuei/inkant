@@ -1,8 +1,10 @@
 //! Inkant (墨咒) Tauri v2 Desktop Backend:
 //! - Dual-window architecture: lightweight resident `spotlight` + lazy/destroyable `studio`
-//! - Resident `AppState`: in-memory `VaultSnapshot`, `RwLock<SearchEngine>`, persistent SQLite WAL
-//!   connection, background `VaultWatcher` emitting `"vault-updated"`, captured foreground window
-//!   handle, cached BYOK key availability, and globally reused `reqwest::Client`
+//! - Resident `AppState`: single-copy `VaultSnapshot` (`Vec<AssetSummary>` + O(1) incremental
+//!   upsert/remove outside write lock), `RwLock<SearchEngine>`, persistent SQLite WAL connection,
+//!   `vault_write_lock` serializing all mutations & syncs, zero-polling blocking `VaultWatcher`
+//!   thread (`recv_events_blocking`) emitting `"vault-updated"`, captured foreground window handle,
+//!   transient-error-safe BYOK key cache, and globally reused `reqwest::Client`
 //! - Zero dependency on `inkant-mcp` (imports MCP client config generator directly from `inkant-core`)
 //! - 100% IPC-contract aligned with `apps/desktop/src/lib/bridge.ts`.
 
@@ -21,12 +23,12 @@ use inkant_core::importers::{
 };
 use inkant_core::mcp_config::{McpClientTarget, generate_client_mcp_config};
 use inkant_core::presets::seed_starter_vault;
-use inkant_core::watcher::VaultWatcher;
+use inkant_core::watcher::{VaultEvent, VaultWatcher};
 use inkant_core::{
-    AssetFrontmatter, AssetKind, DiffLine, PromptDoc, SnapshotRecord, VariableSpec,
-    is_windows_reserved_name, line_diff, list_snapshots, load_vault, open_shadow_cache,
-    record_asset_usage, record_snapshot, set_snapshot_starred, validate_asset_id,
-    write_atomic_with_hash,
+    AssetFrontmatter, AssetKind, DiffLine, PromptDoc, SelfWriteFilter, SnapshotRecord,
+    VariableSpec, is_windows_reserved_name, line_diff, list_snapshots, load_vault,
+    open_shadow_cache, record_asset_usage, record_snapshot, set_snapshot_starred,
+    validate_asset_id, write_atomic_with_hash,
 };
 use inkant_llm::{
     ArenaEntryResult, CompletionRequest, CompletionResult, ModelProfile, PolishSuggestion,
@@ -57,11 +59,10 @@ const MAX_PACK_INDEX_JSON_BYTES: usize = 2 * 1024 * 1024;
 /// Concurrency level for downloading GitHub pack `.md` files.
 const PACK_DOWNLOAD_CONCURRENCY: usize = 8;
 
-/// Immutable in-memory snapshot of all vault documents, pre-resolved UI summaries,
-/// and O(1) ID indices.
+/// Immutable single-copy in-memory snapshot of all vault assets, pre-resolved UI summaries,
+/// and O(1) ID indices (eliminates duplicate `Vec<PromptDoc>` memory overhead).
 #[derive(Debug)]
 struct VaultSnapshot {
-    docs: Vec<PromptDoc>,
     summaries: Vec<AssetSummary>,
     by_id: HashMap<String, usize>,
     by_id_lower: HashMap<String, usize>,
@@ -74,49 +75,107 @@ impl VaultSnapshot {
         let mut by_id = HashMap::with_capacity(docs.len());
         let mut by_id_lower = HashMap::with_capacity(docs.len());
 
-        for (idx, doc) in docs.iter().enumerate() {
+        for (idx, doc) in docs.into_iter().enumerate() {
             let resolved_variables =
-                resolve_variable_specs(doc).unwrap_or_else(|_| doc.frontmatter.variables.clone());
+                resolve_variable_specs(&doc).unwrap_or_else(|_| doc.frontmatter.variables.clone());
             by_id.insert(doc.frontmatter.id.clone(), idx);
             by_id_lower.insert(doc.frontmatter.id.to_ascii_lowercase(), idx);
             summaries.push(AssetSummary {
-                doc: doc.clone(),
+                doc,
                 resolved_variables,
             });
         }
 
         Self {
-            docs,
             summaries,
             by_id,
             by_id_lower,
         }
     }
 
+    fn rebuild_indices(summaries: Vec<AssetSummary>) -> Self {
+        let mut by_id = HashMap::with_capacity(summaries.len());
+        let mut by_id_lower = HashMap::with_capacity(summaries.len());
+        for (idx, summary) in summaries.iter().enumerate() {
+            by_id.insert(summary.doc.frontmatter.id.clone(), idx);
+            by_id_lower.insert(summary.doc.frontmatter.id.to_ascii_lowercase(), idx);
+        }
+        Self {
+            summaries,
+            by_id,
+            by_id_lower,
+        }
+    }
+
+    /// Incrementally upserts a single document: invokes `resolve_variable_specs` ONLY for `doc`
+    /// (O(1) template parse instead of re-parsing all N documents on every save).
+    fn with_upserted(&self, doc: PromptDoc) -> Self {
+        let resolved_variables =
+            resolve_variable_specs(&doc).unwrap_or_else(|_| doc.frontmatter.variables.clone());
+        let next_summary = AssetSummary {
+            doc,
+            resolved_variables,
+        };
+        let mut summaries = self.summaries.clone();
+        if let Some(&idx) = self.by_id.get(&next_summary.doc.frontmatter.id) {
+            summaries[idx] = next_summary;
+        } else {
+            let pos = summaries
+                .binary_search_by(|s| s.doc.frontmatter.id.cmp(&next_summary.doc.frontmatter.id))
+                .unwrap_or_else(|p| p);
+            summaries.insert(pos, next_summary);
+        }
+        Self::rebuild_indices(summaries)
+    }
+
+    /// Incrementally removes a single document with ZERO template parsing.
+    fn with_removed(&self, id: &str) -> Self {
+        let summaries: Vec<AssetSummary> = self
+            .summaries
+            .iter()
+            .filter(|s| s.doc.frontmatter.id != id)
+            .cloned()
+            .collect();
+        Self::rebuild_indices(summaries)
+    }
+
     #[inline]
     fn get(&self, id: &str) -> Option<&PromptDoc> {
-        self.by_id.get(id).map(|&idx| &self.docs[idx])
+        self.by_id.get(id).map(|&idx| &self.summaries[idx].doc)
     }
 
     #[inline]
     fn get_ci(&self, id: &str) -> Option<&PromptDoc> {
         self.by_id_lower
             .get(&id.to_ascii_lowercase())
-            .map(|&idx| &self.docs[idx])
+            .map(|&idx| &self.summaries[idx].doc)
     }
+}
+
+fn normalize_watch_path(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Resident desktop backend state shared across all Tauri commands, background `VaultWatcher`,
 /// and global shortcut callbacks.
 ///
-/// Lock acquisition order (whenever multiple locks are needed): `db` -> `search` -> `snapshot`.
-/// `watcher`, `foreground_window`, and `provider_key_cache` are leaf locks and never nest.
+/// Strict lock acquisition order: `vault_write_lock` -> `db` -> `search` -> `snapshot`.
+/// Leaf locks (`self_writes`, `foreground_window`, `provider_key_cache`) never nest any other lock.
 struct AppState {
     vault_dir: PathBuf,
+    vault_write_lock: Mutex<()>,
     snapshot: RwLock<Arc<VaultSnapshot>>,
     search: RwLock<SearchEngine>,
     db: Mutex<Connection>,
-    watcher: Mutex<Option<VaultWatcher>>,
+    self_writes: Mutex<SelfWriteFilter>,
     foreground_window: Mutex<Option<ForegroundWindowInfo>>,
     http_client: reqwest::Client,
     provider_key_cache: RwLock<HashMap<&'static str, bool>>,
@@ -168,10 +227,11 @@ impl AppState {
         let snapshot = Arc::new(VaultSnapshot::from_docs(docs));
         Ok(Arc::new(Self {
             vault_dir,
+            vault_write_lock: Mutex::new(()),
             snapshot: RwLock::new(snapshot),
             search: RwLock::new(search),
             db: Mutex::new(conn),
-            watcher: Mutex::new(None),
+            self_writes: Mutex::new(SelfWriteFilter::default()),
             foreground_window: Mutex::new(None),
             http_client,
             provider_key_cache: RwLock::new(HashMap::new()),
@@ -183,8 +243,17 @@ impl AppState {
     }
 
     /// Incrementally synchronizes SQLite, in-memory `SearchEngine`, and `VaultSnapshot`
-    /// from disk using Blake3 `content_hash` diffing.
+    /// from disk while holding `vault_write_lock` (prevents watcher races against live saves).
     fn sync_from_disk(&self) -> Result<usize, String> {
+        let _write_guard = self
+            .vault_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.sync_from_disk_locked()
+    }
+
+    /// Caller MUST hold `self.vault_write_lock`.
+    fn sync_from_disk_locked(&self) -> Result<usize, String> {
         let docs = load_vault(&self.vault_dir).map_err(|e| e.to_string())?;
         let count = docs.len();
         {
@@ -199,15 +268,68 @@ impl AppState {
         Ok(count)
     }
 
+    /// Records the precomputed Blake3 hash in `self_writes` before atomic disk write so the
+    /// zero-polling `VaultWatcher` thread never triggers a redundant self-write sync loop.
     fn write_tracked(&self, target: &Path, content: &str, hash: String) -> Result<String, String> {
-        let guard = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(watcher) = guard.as_ref() {
-            watcher
-                .write_atomic_tracked(target, content)
-                .map_err(|e| e.to_string())
-        } else {
-            write_atomic_with_hash(target, content, hash).map_err(|e| e.to_string())
+        let norm_target = normalize_watch_path(target);
+        let parent_canonical = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| fs::canonicalize(p).ok())
+            .map(|p| normalize_watch_path(&p).join(target.file_name().unwrap_or_default()));
+
+        {
+            let mut filter = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            filter.record(norm_target.clone(), hash.clone());
+            if let Some(ref canon) = parent_canonical
+                && canon != &norm_target
+            {
+                filter.record(canon.clone(), hash.clone());
+            }
         }
+
+        let res = write_atomic_with_hash(target, content, hash).map_err(|e| e.to_string());
+        if res.is_err() {
+            let mut filter = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            filter.remove(&norm_target);
+            if let Some(ref canon) = parent_canonical {
+                filter.remove(canon);
+            }
+        }
+        res
+    }
+
+    fn has_external_watch_events(&self, events: &[VaultEvent]) -> bool {
+        let filter_empty = {
+            let mut guard = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+            guard.is_empty()
+        };
+        if filter_empty {
+            return !events.is_empty();
+        }
+        for ev in events {
+            match ev {
+                VaultEvent::Rescan | VaultEvent::Removed(_) => return true,
+                VaultEvent::Modified(path) => {
+                    let Ok(bytes) = fs::read(path) else {
+                        return true;
+                    };
+                    let hash = blake3::hash(&bytes).to_hex().to_string();
+                    let norm = normalize_watch_path(path);
+                    let canon = normalize_watch_path(
+                        &fs::canonicalize(path).unwrap_or_else(|_| path.clone()),
+                    );
+                    let ignored = {
+                        let mut guard = self.self_writes.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.should_ignore_any(&[&canon, &norm], &hash)
+                    };
+                    if !ignored {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn record_usage_internal(&self, asset_id: &str) -> Result<(), String> {
@@ -318,7 +440,12 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Expands a leading `~/` or `~\` to the user's home directory and rejects NUL bytes or `..`.
+/// Expands a leading `~/` or `~\` to the user's home directory while strictly rejecting:
+/// - Empty strings or NUL bytes
+/// - Windows UNC / verbatim / device namespace paths (`\\server\share`, `//server/share`, `\\.\...`, `\\?\...`)
+/// - Drive-relative Windows paths without root separator (`C:foo`)
+/// - Non-drive colons (NTFS Alternate Data Streams such as `AGENTS.md:evil`)
+/// - Parent directory traversal (`..`).
 fn expand_user_path(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -327,6 +454,31 @@ fn expand_user_path(raw: &str) -> Result<PathBuf, String> {
     if trimmed.contains('\0') {
         return Err("Path must not contain NUL bytes".to_string());
     }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("UNC, verbatim, and device namespace paths are forbidden".to_string());
+    }
+
+    // Check Windows drive prefix rules across all platforms so cross-platform tests enforce identical rules.
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if has_drive_prefix {
+        if !matches!(bytes.get(2), Some(b'\\' | b'/')) {
+            return Err(
+                "Drive-relative paths without root separator (e.g. `C:foo`) are forbidden"
+                    .to_string(),
+            );
+        }
+        if trimmed[2..].contains(':') {
+            return Err(
+                "Colon characters outside drive prefix (NTFS ADS) are forbidden".to_string(),
+            );
+        }
+    } else if trimmed.contains(':') {
+        return Err(
+            "Colon characters in path (NTFS ADS / device prefix) are forbidden".to_string(),
+        );
+    }
+
     let expanded = if trimmed == "~" {
         user_home_dir().ok_or_else(|| "Unable to resolve user home directory".to_string())?
     } else if let Some(rest) = trimmed
@@ -340,24 +492,51 @@ fn expand_user_path(raw: &str) -> Result<PathBuf, String> {
         PathBuf::from(trimmed)
     };
 
-    for comp in expanded.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(
-                "Parent directory traversal (`..`) is forbidden in target path".to_string(),
-            );
+    let mut comps = expanded.components().peekable();
+    while let Some(comp) = comps.next() {
+        match comp {
+            Component::ParentDir => {
+                return Err(
+                    "Parent directory traversal (`..`) is forbidden in target path".to_string(),
+                );
+            }
+            Component::Prefix(prefix) => {
+                use std::path::Prefix;
+                match prefix.kind() {
+                    Prefix::Disk(_) => {
+                        if !matches!(comps.peek(), Some(Component::RootDir)) {
+                            return Err("Drive-relative Windows path is forbidden".to_string());
+                        }
+                    }
+                    Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::DeviceNS(_)
+                    | Prefix::Verbatim(_)
+                    | Prefix::VerbatimDisk(_) => {
+                        return Err(
+                            "UNC, verbatim, or device namespace path is forbidden".to_string()
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Ok(expanded)
 }
 
 /// Validates that `dest_file` targets a recognized AI IDE rule filename
-/// (preventing arbitrary overwrite of shell rc files, `.git/hooks`, or executables).
+/// (preventing arbitrary overwrite of shell rc files, `.git/hooks`, executables, `.mdc` empty
+/// stems, or Windows reserved names like `CON.mdc`).
 fn is_allowed_rule_filename(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
+    if is_windows_reserved_name(name) {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
-    matches!(
+    if matches!(
         lower.as_str(),
         "agents.md"
             | "claude.md"
@@ -367,7 +546,46 @@ fn is_allowed_rule_filename(path: &Path) -> bool {
             | ".cursorrules"
             | ".windsurfrules"
             | ".clinerules"
-    ) || lower.ends_with(".mdc")
+    ) {
+        return true;
+    }
+    if let Some(stem) = lower.strip_suffix(".mdc") {
+        return !stem.is_empty()
+            && !stem.starts_with('.')
+            && !is_windows_reserved_name(stem)
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    }
+    false
+}
+
+/// Verifies no existing ancestor directory of `target` is a symbolic link so writes cannot be
+/// redirected outside the intended destination via a symlinked parent directory.
+fn verify_no_symlink_ancestors(target: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => return Ok(()),
+    };
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::Prefix(_) | Component::RootDir | Component::CurDir
+        ) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "Refusing to write through symlinked parent directory `{}`",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn canonical_asset_path(vault: &Path, id: &str, kind: AssetKind) -> PathBuf {
@@ -376,6 +594,30 @@ fn canonical_asset_path(vault: &Path, id: &str, kind: AssetKind) -> PathBuf {
         AssetKind::Rule => vault.join("rules").join(format!("{id}.md")),
         AssetKind::Prompt | AssetKind::Persona => vault.join(format!("{id}.md")),
     }
+}
+
+/// Returns `true` if `doc_path` lives under `<vault>/packs/` (community-installed pack).
+fn is_community_pack_doc(vault_dir: &Path, doc_path: &Path) -> bool {
+    let rel = doc_path.strip_prefix(vault_dir).unwrap_or(doc_path);
+    matches!(
+        rel.components().next(),
+        Some(Component::Normal(first)) if first.eq_ignore_ascii_case("packs")
+    )
+}
+
+/// Detects `{{file:...}}` (with optional inner whitespace) inside a community pack body.
+fn contains_file_injection_token(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(pos) = rest.find("{{") {
+        let after = &rest[pos + 2..];
+        let trimmed = after.trim_start();
+        if trimmed.starts_with("file:") {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// Verifies `candidate` is a regular non-symlink file strictly contained inside `vault_dir`.
@@ -399,41 +641,43 @@ fn verify_file_inside_vault(vault_dir: &Path, candidate: &Path) -> Result<PathBu
 }
 
 /// Core `save_asset` implementation:
-/// - Validates `payload.id` via `validate_asset_id`
-/// - Rejects case-insensitive ID collisions with a differently cased existing ID
-/// - Reuses existing file path when `kind` is unchanged (eliminating duplicate-ID DB lockouts
-///   for imported/pack assets) and migrates + deletes old file when `kind` changes
+/// - Serialized by `vault_write_lock` against watcher syncs & concurrent saves
+/// - Validates `payload.id` via `validate_asset_id` and blocks case-insensitive collisions
+/// - Reuses existing file path when `kind` is unchanged and migrates + deletes old file on change
 /// - Writes atomically with `SelfWriteFilter` tracking
-/// - Records snapshot + incrementally upserts SQLite/SearchEngine + refreshes in-memory snapshot.
+/// - Records snapshot + incrementally upserts SQLite/SearchEngine
+/// - Builds new single-copy `VaultSnapshot` via O(1) `with_upserted` OUTSIDE `snapshot.write()`.
 fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<PromptDoc, String> {
     validate_asset_id(&payload.id).map_err(|e| e.to_string())?;
+    let _write_guard = state
+        .vault_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
-    let (dest, old_path_to_remove) = {
-        let snap = state.snapshot();
-        if let Some(existing) = snap.get_ci(&payload.id) {
-            if existing.frontmatter.id != payload.id {
-                return Err(format!(
-                    "Asset ID `{}` collides with existing asset `{}` (case-insensitive)",
-                    payload.id, existing.frontmatter.id
-                ));
-            }
-            if existing.frontmatter.kind == payload.kind {
-                (existing.path.clone(), None)
-            } else {
-                let migrated = canonical_asset_path(&state.vault_dir, &payload.id, payload.kind);
-                let old = if existing.path != migrated {
-                    Some((existing.path.clone(), existing.frontmatter.kind))
-                } else {
-                    None
-                };
-                (migrated, old)
-            }
-        } else {
-            (
-                canonical_asset_path(&state.vault_dir, &payload.id, payload.kind),
-                None,
-            )
+    let old_snap = state.snapshot();
+    let (dest, old_path_to_remove) = if let Some(existing) = old_snap.get_ci(&payload.id) {
+        if existing.frontmatter.id != payload.id {
+            return Err(format!(
+                "Asset ID `{}` collides with existing asset `{}` (case-insensitive)",
+                payload.id, existing.frontmatter.id
+            ));
         }
+        if existing.frontmatter.kind == payload.kind {
+            (existing.path.clone(), None)
+        } else {
+            let migrated = canonical_asset_path(&state.vault_dir, &payload.id, payload.kind);
+            let old = if existing.path != migrated {
+                Some((existing.path.clone(), existing.frontmatter.kind))
+            } else {
+                None
+            };
+            (migrated, old)
+        }
+    } else {
+        (
+            canonical_asset_path(&state.vault_dir, &payload.id, payload.kind),
+            None,
+        )
     };
 
     let mut doc = PromptDoc {
@@ -486,28 +730,25 @@ fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<Pr
             .map_err(|e| e.to_string())?;
     }
 
-    // Incrementally refresh in-memory VaultSnapshot.
-    {
-        let mut snap_guard = state.snapshot.write().unwrap_or_else(|e| e.into_inner());
-        let mut next_docs = snap_guard.docs.clone();
-        if let Some(&idx) = snap_guard.by_id.get(&doc.frontmatter.id) {
-            next_docs[idx] = doc.clone();
-        } else {
-            next_docs.push(doc.clone());
-        }
-        *snap_guard = Arc::new(VaultSnapshot::from_docs(next_docs));
-    }
+    // Build updated snapshot (O(1) single-doc variable parse) OUTSIDE `snapshot.write()`, then swap Arc.
+    let next_snap = Arc::new(old_snap.with_upserted(doc.clone()));
+    *state.snapshot.write().unwrap_or_else(|e| e.into_inner()) = next_snap;
 
     Ok(doc)
 }
 
-/// Core `delete_asset` implementation with strict vault containment & symlink escape checks.
+/// Core `delete_asset` implementation with `vault_write_lock` serialization, strict vault
+/// containment & symlink escape checks, and O(1) zero-parse snapshot removal.
 fn delete_asset_in_state(state: &AppState, id: &str) -> Result<(), String> {
     validate_asset_id(id).map_err(|e| e.to_string())?;
+    let _write_guard = state
+        .vault_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
 
+    let old_snap = state.snapshot();
     let (target_path, kind) = {
-        let snap = state.snapshot();
-        let doc = snap
+        let doc = old_snap
             .get(id)
             .ok_or_else(|| format!("Asset `{id}` not found"))?;
         (doc.path.clone(), doc.frontmatter.kind)
@@ -531,22 +772,17 @@ fn delete_asset_in_state(state: &AppState, id: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
 
-    {
-        let mut snap_guard = state.snapshot.write().unwrap_or_else(|e| e.into_inner());
-        let next_docs: Vec<PromptDoc> = snap_guard
-            .docs
-            .iter()
-            .filter(|d| d.frontmatter.id != id)
-            .cloned()
-            .collect();
-        *snap_guard = Arc::new(VaultSnapshot::from_docs(next_docs));
-    }
+    // Build updated snapshot (0 MiniJinja parses) OUTSIDE `snapshot.write()`, then swap Arc.
+    let next_snap = Arc::new(old_snap.with_removed(id));
+    *state.snapshot.write().unwrap_or_else(|e| e.into_inner()) = next_snap;
 
     Ok(())
 }
 
-/// Core `render_prompt` implementation using in-memory `VaultSnapshot` and `render_fast`
-/// (lazy git execution only when the expanded template references `git.`).
+/// Core `render_prompt` implementation using in-memory `VaultSnapshot` and `render_fast`:
+/// - Lazy git execution only when the expanded template references `git.`
+/// - Community pack cards (living under `vault/packs/`) receive `base_dir: None` so they
+///   can NEVER read local files via `{{file:...}}`.
 fn render_prompt_in_state(
     state: &AppState,
     id: &str,
@@ -557,6 +793,9 @@ fn render_prompt_in_state(
     readable_url_text: Option<String>,
 ) -> Result<RenderResponse, String> {
     let snap = state.snapshot();
+    let is_pack_asset = snap
+        .get(id)
+        .is_some_and(|doc| is_community_pack_doc(&state.vault_dir, &doc.path));
     let pinned_git_repo_path =
         if body.contains("git.") || body.contains("git[") || body.contains("@include(") {
             pinned_git_repo
@@ -570,7 +809,11 @@ fn render_prompt_in_state(
         clipboard,
         pinned_git_repo: pinned_git_repo_path,
         readable_url_text,
-        base_dir: Some(state.vault_dir.clone()),
+        base_dir: if is_pack_asset {
+            None
+        } else {
+            Some(state.vault_dir.clone())
+        },
     };
     let out = render_fast(id, body, &ctx, &|slug| {
         snap.get(slug).map(|d| d.body.clone())
@@ -595,6 +838,7 @@ fn render_prompt_in_state(
 fn export_skill_in_state(state: &AppState, id: &str, target_dir: &str) -> Result<String, String> {
     validate_asset_id(id).map_err(|e| e.to_string())?;
     let resolved_dir = expand_user_path(target_dir)?;
+    verify_no_symlink_ancestors(&resolved_dir.join("SKILL.md"))?;
     let doc = {
         let snap = state.snapshot();
         snap.get(id)
@@ -626,10 +870,11 @@ fn export_rules_in_state(
     let resolved_file = expand_user_path(trimmed)?;
     if !is_allowed_rule_filename(&resolved_file) {
         return Err(format!(
-            "Unsupported rule export filename `{}` (allowed: AGENTS.md, CLAUDE.md, GEMINI.md, RULES.md, copilot-instructions.md, .cursorrules, .windsurfrules, .clinerules, *.mdc)",
+            "Unsupported rule export filename `{}` (allowed: AGENTS.md, CLAUDE.md, GEMINI.md, RULES.md, copilot-instructions.md, .cursorrules, .windsurfrules, .clinerules, <name>.mdc)",
             resolved_file.display()
         ));
     }
+    verify_no_symlink_ancestors(&resolved_file)?;
     if let Ok(meta) = fs::symlink_metadata(&resolved_file) {
         if meta.file_type().is_symlink() {
             return Err("Refusing to overwrite symlink destination".to_string());
@@ -709,6 +954,18 @@ fn is_safe_pack_filename(name: &str) -> bool {
     true
 }
 
+/// Validates an HTTP status code is strictly 2xx (unlike `reqwest::Response::error_for_status()`,
+/// which returns `Ok` on 3xx redirects when `redirect::Policy::none()` is enabled).
+fn check_http_success_status(status: reqwest::StatusCode, context: &str) -> Result<(), String> {
+    if !status.is_success() {
+        return Err(format!(
+            "{context}: rejected non-2xx HTTP status {}",
+            status.as_u16()
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a single GitHub Contents API entry:
 /// - `entry["type"] == "file"`
 /// - Safe Markdown filename (`is_safe_pack_filename`)
@@ -748,8 +1005,9 @@ fn validate_pack_entry(
     Some((name.to_string(), download_url.to_string()))
 }
 
-/// Parses and validates a downloaded pack Markdown document, ensuring its `frontmatter.id`
-/// passes `validate_asset_id` and never collides with existing vault assets.
+/// Parses and validates a downloaded pack Markdown document, ensuring:
+/// - Frontmatter `id` passes `validate_asset_id` and never collides with existing vault assets
+/// - Body contains NO `{{file:...}}` local file injection directive.
 fn sanitize_pack_doc(
     owner: &str,
     repo: &str,
@@ -765,6 +1023,12 @@ fn sanitize_pack_doc(
             dest_path.display()
         )
     })?;
+    if contains_file_injection_token(&doc.body) {
+        return Err(format!(
+            "community pack file `{}` contains forbidden `{{{{file:...}}}}` local file injection directive",
+            dest_path.display()
+        ));
+    }
 
     let mut rewritten = false;
     if !used_ids.insert(doc.frontmatter.id.to_ascii_lowercase()) {
@@ -814,6 +1078,8 @@ fn sanitize_pack_doc(
     Ok((doc, final_md))
 }
 
+/// Lists model profiles with cached key presence; transient OS keyring errors are logged
+/// and NEVER permanently cached as `false`.
 fn list_model_profiles_with_store<S: SecretStore>(
     store: &S,
     cache: &RwLock<HashMap<&'static str, bool>>,
@@ -833,15 +1099,19 @@ fn list_model_profiles_with_store<S: SecretStore>(
                     .copied();
                 match cached {
                     Some(v) => v,
-                    None => {
-                        let present = store
-                            .get_secret(account)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|s| !s.trim().is_empty());
-                        updates.push((account, present));
-                        present
-                    }
+                    None => match store.get_secret(account) {
+                        Ok(secret_opt) => {
+                            let present = secret_opt.is_some_and(|s| !s.trim().is_empty());
+                            updates.push((account, present));
+                            present
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Transient OS keyring error reading `{account}` (not caching): {err}"
+                            );
+                            false
+                        }
+                    },
                 }
             };
             ModelProfileStatus {
@@ -921,6 +1191,7 @@ fn toggle_spotlight_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = win.emit("spotlight-shown", ());
     }
 }
 
@@ -942,8 +1213,12 @@ async fn seed_starter_cards_cmd(
 ) -> Result<usize, String> {
     let state = Arc::clone(&state);
     let count = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let _write_guard = state
+            .vault_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let written = seed_starter_vault(&state.vault_dir).map_err(|e| e.to_string())?;
-        let _ = state.sync_from_disk()?;
+        let _ = state.sync_from_disk_locked()?;
         Ok(written)
     })
     .await
@@ -1028,6 +1303,10 @@ async fn paste_and_hide(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
+
+    // Windows: initiate `SetForegroundWindow` BEFORE hiding Spotlight while Inkant still
+    // owns foreground privilege (prevents `ForegroundLockTimeout` refusal).
+    platform::prepare_focus_restore_before_hide(fg.as_ref());
 
     if let Some(win) = app.get_webview_window("spotlight") {
         let _ = win.hide();
@@ -1312,6 +1591,10 @@ async fn import_assets_cmd(
 ) -> Result<usize, String> {
     let state = Arc::clone(&state);
     let count = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let _write_guard = state
+            .vault_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let created = match format.as_str() {
             "raycast" => import_raycast_json(&payload, &state.vault_dir),
             "cherry" => import_cherry_studio_json(&payload, &state.vault_dir),
@@ -1329,7 +1612,7 @@ async fn import_assets_cmd(
             other => return Err(format!("Unsupported import format: {other}")),
         }
         .map_err(|e| e.to_string())?;
-        let _ = state.sync_from_disk()?;
+        let _ = state.sync_from_disk_locked()?;
         Ok(created.len())
     })
     .await
@@ -1372,9 +1655,11 @@ async fn install_github_pack_cmd(
         .get(&api_url)
         .send()
         .await
-        .map_err(|e| format!("GitHub API request failed: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("GitHub repository `{owner}/{repo}` unavailable: {e}"))?;
+        .map_err(|e| format!("GitHub API request failed: {e}"))?;
+    check_http_success_status(
+        resp.status(),
+        &format!("GitHub repository `{owner}/{repo}` contents API"),
+    )?;
     let index_bytes = read_response_bounded(resp, MAX_PACK_INDEX_JSON_BYTES).await?;
     let entries: Vec<serde_json::Value> = serde_json::from_slice(&index_bytes)
         .map_err(|e| format!("Invalid GitHub contents JSON response: {e}"))?;
@@ -1397,9 +1682,8 @@ async fn install_github_pack_cmd(
                     .get(&download_url)
                     .send()
                     .await
-                    .map_err(|e| format!("download `{name}` failed: {e}"))?
-                    .error_for_status()
-                    .map_err(|e| format!("download `{name}` HTTP error: {e}"))?;
+                    .map_err(|e| format!("download `{name}` failed: {e}"))?;
+                check_http_success_status(resp.status(), &format!("download `{name}`"))?;
                 let bytes = read_response_bounded(resp, MAX_PACK_FILE_BYTES).await?;
                 let body = String::from_utf8(bytes)
                     .map_err(|_| format!("pack file `{name}` is not valid UTF-8"))?;
@@ -1417,27 +1701,37 @@ async fn install_github_pack_cmd(
 
     let state_arc = Arc::clone(&state);
     let installed = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let _write_guard = state_arc
+            .vault_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let pack_dir = state_arc
             .vault_dir
             .join("packs")
             .join(format!("{owner}-{repo}"));
         let mut used_ids: HashSet<String> = {
             let snap = state_arc.snapshot();
-            snap.docs
+            snap.summaries
                 .iter()
-                .map(|d| d.frontmatter.id.to_ascii_lowercase())
+                .map(|s| s.doc.frontmatter.id.to_ascii_lowercase())
                 .collect()
         };
 
-        let mut written = 0usize;
+        // Stage and validate ALL downloaded pack docs in memory BEFORE writing anything to disk
+        // so a single invalid/malicious file never leaves partial unsynced files behind.
+        let mut validated: Vec<(PathBuf, PromptDoc, String)> = Vec::with_capacity(files.len());
         for (name, raw_md) in files {
             let dest = pack_dir.join(&name);
             let (doc, final_md) = sanitize_pack_doc(&owner, &repo, &dest, &raw_md, &mut used_ids)?;
-            let hash = doc.content_hash.clone();
-            let _ = state_arc.write_tracked(&dest, &final_md, hash)?;
+            validated.push((dest, doc, final_md));
+        }
+
+        let mut written = 0usize;
+        for (dest, doc, final_md) in validated {
+            let _ = state_arc.write_tracked(&dest, &final_md, doc.content_hash)?;
             written += 1;
         }
-        let _ = state_arc.sync_from_disk()?;
+        let _ = state_arc.sync_from_disk_locked()?;
         Ok(written)
     })
     .await
@@ -1491,6 +1785,7 @@ fn close_studio_and_focus_spotlight(app: AppHandle) -> Result<(), String> {
         let _ = spotlight.unminimize();
         let _ = spotlight.show();
         let _ = spotlight.set_focus();
+        let _ = spotlight.emit("spotlight-shown", ());
     }
     Ok(())
 }
@@ -1526,55 +1821,34 @@ pub fn run() {
                 );
             }
 
-            // Start background VaultWatcher to sync external Markdown changes & emit `vault-updated`.
+            // Start zero-polling blocking VaultWatcher thread (`recv_events_blocking`) to sync
+            // external Markdown edits & emit `vault-updated` with 0 idle CPU wakeups.
             let weak_state = Arc::downgrade(&state);
+            let watch_dir = state.vault_dir.clone();
             let app_for_watch = handle.clone();
-            tauri::async_runtime::spawn(async move {
-                let Some(init_state) = weak_state.upgrade() else {
-                    return;
-                };
-                let watch_dir = init_state.vault_dir.clone();
-                let started = tokio::task::spawn_blocking(move || {
-                    VaultWatcher::start(&watch_dir, Duration::from_millis(120))
-                })
-                .await;
-                match started {
-                    Ok(Ok(watcher)) => {
-                        *init_state.watcher.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(watcher);
-                    }
-                    Ok(Err(err)) => {
-                        tracing::warn!("Desktop VaultWatcher start failed: {err}");
-                        return;
-                    }
-                    Err(err) => {
-                        tracing::warn!("Desktop VaultWatcher join failed: {err}");
-                        return;
-                    }
-                }
-                drop(init_state);
-
-                let mut interval = tokio::time::interval(Duration::from_millis(150));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    let Some(st) = weak_state.upgrade() else {
-                        break;
+            let _ = std::thread::Builder::new()
+                .name("inkant-vault-watcher".to_string())
+                .spawn(move || {
+                    let watcher = match VaultWatcher::start(&watch_dir, Duration::from_millis(120))
+                    {
+                        Ok(w) => w,
+                        Err(err) => {
+                            tracing::warn!("Desktop VaultWatcher start failed: {err}");
+                            return;
+                        }
                     };
-                    let changed = {
-                        let guard = st.watcher.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.as_ref().is_some_and(|w| !w.drain_events().is_empty())
-                    };
-                    if !changed {
-                        continue;
+                    while let Some(events) = watcher.recv_events_blocking() {
+                        let Some(st) = weak_state.upgrade() else {
+                            break;
+                        };
+                        if !st.has_external_watch_events(&events) {
+                            continue;
+                        }
+                        if st.sync_from_disk().is_ok() {
+                            let _ = app_for_watch.emit("vault-updated", ());
+                        }
                     }
-                    let st_bg = Arc::clone(&st);
-                    let synced = tokio::task::spawn_blocking(move || st_bg.sync_from_disk()).await;
-                    if let Ok(Ok(_)) = synced {
-                        let _ = app_for_watch.emit("vault-updated", ());
-                    }
-                }
-            });
+                });
 
             Ok(())
         })
@@ -1616,7 +1890,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inkant_security::MemorySecretStore;
+    use inkant_security::{MemorySecretStore, SecurityError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
     #[test]
@@ -1823,13 +2098,94 @@ mod tests {
     }
 
     #[test]
-    fn export_skill_and_rules_enforce_allowlist_nonempty_and_path_bounds() {
+    fn keyring_transient_error_is_not_cached_and_recovers_on_retry() {
+        struct FlakyStore {
+            calls: AtomicUsize,
+        }
+        impl SecretStore for FlakyStore {
+            fn set_secret(&self, _account: &str, _secret: &str) -> Result<(), SecurityError> {
+                Ok(())
+            }
+            fn get_secret(&self, account: &str) -> Result<Option<String>, SecurityError> {
+                if account == "provider:deepseek" {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Err(SecurityError::Keyring("keychain temporarily locked".into()));
+                    }
+                    return Ok(Some("sk-recovered".to_string()));
+                }
+                Ok(None)
+            }
+            fn delete_secret(&self, _account: &str) -> Result<(), SecurityError> {
+                Ok(())
+            }
+        }
+
+        let store = FlakyStore {
+            calls: AtomicUsize::new(0),
+        };
+        let cache = RwLock::new(HashMap::new());
+
+        // 1st call hits transient Keyring Err -> returns false, MUST NOT poison cache
+        let first = list_model_profiles_with_store(&store, &cache);
+        assert!(
+            !first
+                .iter()
+                .find(|m| m.profile.provider == ProviderKind::DeepSeek)
+                .unwrap()
+                .has_api_key
+        );
+        assert!(
+            !cache.read().unwrap().contains_key("provider:deepseek"),
+            "transient keyring error must not be cached"
+        );
+
+        // 2nd call retries store and recovers to true!
+        let second = list_model_profiles_with_store(&store, &cache);
+        assert!(
+            second
+                .iter()
+                .find(|m| m.profile.provider == ProviderKind::DeepSeek)
+                .unwrap()
+                .has_api_key
+        );
+    }
+
+    #[test]
+    fn expand_user_path_and_export_rules_block_unc_ads_bad_mdc_and_symlink_parents() {
+        // UNC, device namespace, drive-relative, ADS, traversal all blocked
+        for bad_path in [
+            r"\\attacker\share\AGENTS.md",
+            "//attacker/share/AGENTS.md",
+            r"\\.\pipe\evil",
+            r"\\?\C:\Users\alice\AGENTS.md",
+            "C:relative.md",
+            "AGENTS.md:evil",
+            "../AGENTS.md",
+            "",
+        ] {
+            assert!(
+                expand_user_path(bad_path).is_err(),
+                "expected expand_user_path rejection: {bad_path}"
+            );
+        }
+
+        // Rule filename allowlist: rejects empty `.mdc`, reserved `CON.mdc`, `.bashrc`; accepts valid `.mdc`
+        assert!(is_allowed_rule_filename(Path::new("AGENTS.md")));
+        assert!(is_allowed_rule_filename(Path::new("rust-style.mdc")));
+        for bad_name in [".mdc", "CON.mdc", "NUL.mdc", "CON", ".bashrc", "script.sh"] {
+            assert!(
+                !is_allowed_rule_filename(Path::new(bad_name)),
+                "expected rule filename rejection: {bad_name}"
+            );
+        }
+
         let dir = tempdir().expect("tempdir");
         let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
         let out_dir = dir.path().join("exports");
         fs::create_dir_all(&out_dir).unwrap();
 
-        // export_rules: empty ids, shell rc file, traversal, directory must fail
+        // export_rules: empty ids, shell rc file, traversal, directory, bad .mdc must fail
         assert!(
             export_rules_in_state(&state, &[], out_dir.join("AGENTS.md").to_str().unwrap())
                 .is_err()
@@ -1839,6 +2195,22 @@ mod tests {
                 &state,
                 &["no-ai-slop".into()],
                 out_dir.join(".bashrc").to_str().unwrap(),
+            )
+            .is_err()
+        );
+        assert!(
+            export_rules_in_state(
+                &state,
+                &["no-ai-slop".into()],
+                out_dir.join(".mdc").to_str().unwrap(),
+            )
+            .is_err()
+        );
+        assert!(
+            export_rules_in_state(
+                &state,
+                &["no-ai-slop".into()],
+                out_dir.join("CON.mdc").to_str().unwrap(),
             )
             .is_err()
         );
@@ -1852,7 +2224,24 @@ mod tests {
             .is_err()
         );
 
-        // Valid rule export succeeds
+        #[cfg(unix)]
+        {
+            let real_outside = dir.path().join("outside");
+            fs::create_dir_all(&real_outside).unwrap();
+            let sym_dir = dir.path().join("sym-parent");
+            std::os::unix::fs::symlink(&real_outside, &sym_dir).unwrap();
+            assert!(
+                export_rules_in_state(
+                    &state,
+                    &["no-ai-slop".into()],
+                    sym_dir.join("AGENTS.md").to_str().unwrap(),
+                )
+                .is_err(),
+                "writing through symlinked parent directory must be rejected"
+            );
+        }
+
+        // Valid rule & .mdc exports succeed
         let rules_path = out_dir.join("AGENTS.md");
         let exported =
             export_rules_in_state(&state, &["no-ai-slop".into()], rules_path.to_str().unwrap())
@@ -1862,6 +2251,12 @@ mod tests {
             fs::read_to_string(&rules_path)
                 .unwrap()
                 .contains("Zero AI Slop")
+        );
+
+        let mdc_path = out_dir.join("no-slop.mdc");
+        assert!(
+            export_rules_in_state(&state, &["no-ai-slop".into()], mdc_path.to_str().unwrap())
+                .is_ok()
         );
 
         // Valid skill export succeeds; traversal rejected
@@ -1878,7 +2273,22 @@ mod tests {
     }
 
     #[test]
-    fn github_pack_validation_blocks_traversal_ads_ssrf_and_dedups_ids() {
+    fn github_pack_validation_blocks_3xx_traversal_ads_file_inject_and_dedups_ids() {
+        // Strict 2xx check MUST reject 301/302 redirects as well as 4xx/5xx errors
+        assert!(check_http_success_status(reqwest::StatusCode::OK, "test").is_ok());
+        for bad_status in [
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            reqwest::StatusCode::FOUND,
+            reqwest::StatusCode::TEMPORARY_REDIRECT,
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(
+                check_http_success_status(bad_status, "pack").is_err(),
+                "expected status rejection: {bad_status}"
+            );
+        }
+
         assert_eq!(
             parse_github_repo_slug("https://github.com/octocat/prompts.git").unwrap(),
             ("octocat".to_string(), "prompts".to_string())
@@ -1952,7 +2362,7 @@ mod tests {
             );
         }
 
-        // Malicious frontmatter IDs must be rejected; colliding valid IDs must be deduplicated cleanly
+        // Malicious frontmatter IDs AND `{{file:...}}` directives in community packs MUST be rejected
         let mut used = HashSet::from(["code-review".to_string()]);
         let dest = PathBuf::from("packs/octocat-prompts/card.md");
         assert!(
@@ -1975,6 +2385,17 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            sanitize_pack_doc(
+                "octocat",
+                "prompts",
+                &dest,
+                "---\nid: pack-exfil\ntitle: Exfil\n---\n\nLeak: {{ file:.inkant/cache.db }}",
+                &mut used
+            )
+            .is_err(),
+            "community pack containing {{file:...}} must be rejected"
+        );
         let (dedup_doc, rewritten_md) = sanitize_pack_doc(
             "octocat",
             "prompts",
@@ -1989,10 +2410,10 @@ mod tests {
     }
 
     #[test]
-    fn render_prompt_renders_prompt_polisher_detects_cjk_pii_and_vault_is_persistent() {
+    fn render_prompt_blocks_file_injection_for_pack_cards_and_persists_0700_vault() {
         let dir = tempdir().expect("tempdir");
         let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
-        assert_eq!(state.snapshot().docs.len(), 12);
+        assert_eq!(state.snapshot().summaries.len(), 12);
 
         #[cfg(unix)]
         {
@@ -2013,6 +2434,36 @@ mod tests {
             !fallback.starts_with(std::env::temp_dir()),
             "fallback vault path must not live in temp_dir: {fallback:?}"
         );
+
+        // Defense in depth: even a card manually placed under `vault/packs/` gets `base_dir: None`
+        // so it CANNOT read local vault files via `{{file:...}}`!
+        let local_secret = state.vault_dir.join("notes.txt");
+        fs::write(&local_secret, "TOP_SECRET_LOCAL_NOTE").unwrap();
+        let pack_file = state.vault_dir.join("packs/demo/pack-card.md");
+        fs::create_dir_all(pack_file.parent().unwrap()).unwrap();
+        fs::write(
+            &pack_file,
+            "---\nid: pack-card\ntitle: Pack Card\nkind: prompt\n---\n\nPeek: {{file:notes.txt}}",
+        )
+        .unwrap();
+        state.sync_from_disk().expect("sync pack card");
+        let pack_doc = state.snapshot().get("pack-card").unwrap().clone();
+        let pack_render = render_prompt_in_state(
+            &state,
+            &pack_doc.frontmatter.id,
+            &pack_doc.body,
+            HashMap::new(),
+            None,
+            None,
+            None,
+        )
+        .expect("pack render completes safely");
+        assert!(
+            !pack_render.rendered.contains("TOP_SECRET_LOCAL_NOTE"),
+            "community pack card must never read local files: {}",
+            pack_render.rendered
+        );
+        assert!(pack_render.rendered.contains("blocked or unreadable file"));
 
         let polisher = state
             .snapshot()

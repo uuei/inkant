@@ -30,7 +30,7 @@ import type { AssetKind, AssetSummary } from "../types";
 
 interface StudioViewProps {
   assets: AssetSummary[];
-  initialAssetId?: string;
+  initialAssetTarget?: { id: string; nonce: number };
   dark: boolean;
   onToggleDark: () => void;
   onBackToSpotlight: () => void;
@@ -46,7 +46,7 @@ interface DraftBaseline {
 
 export function StudioView({
   assets,
-  initialAssetId,
+  initialAssetTarget,
   dark,
   onToggleDark,
   onBackToSpotlight,
@@ -57,7 +57,7 @@ export function StudioView({
   const [rawSourceMode, setRawSourceMode] = useState(false);
   const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<string>(
-    initialAssetId ?? assets[0]?.doc.frontmatter.id ?? "code-review",
+    initialAssetTarget?.id ?? assets[0]?.doc.frontmatter.id ?? "code-review",
   );
 
   const [titleDraft, setTitleDraft] = useState("");
@@ -82,13 +82,13 @@ export function StudioView({
   const { toast: saveToast, showToast } = useTimedToast(2400);
   const editorRef = useRef<PromptCodeEditorHandle | null>(null);
 
-  // Follow external select-asset events from Spotlight / Tauri
+  // Follow external select-asset events from Spotlight / Tauri (including repeated same-ID selection via nonce)
   useEffect(() => {
-    if (initialAssetId) {
-      setSelectedId(initialAssetId);
-      if (kindFilter === "playground") setKindFilter("all");
+    if (initialAssetTarget?.id) {
+      setSelectedId(initialAssetTarget.id);
+      setKindFilter((prev) => (prev === "playground" ? "all" : prev));
     }
-  }, [initialAssetId]);
+  }, [initialAssetTarget]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

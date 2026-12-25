@@ -17,6 +17,8 @@ use crate::{
 
 const MAX_IMPORT_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_OBSIDIAN_DEPTH: usize = 16;
+const MAX_OBSIDIAN_FILES: usize = 500;
+const MAX_OBSIDIAN_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct RaycastSnippet {
@@ -349,13 +351,16 @@ fn import_obsidian_recursive(
     counter: &mut usize,
     created: &mut Vec<PathBuf>,
 ) -> Result<(), CoreError> {
-    if depth > MAX_OBSIDIAN_DEPTH {
+    if depth > MAX_OBSIDIAN_DEPTH || created.len() >= MAX_OBSIDIAN_FILES {
         return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return Ok(());
     };
     for entry_res in entries {
+        if created.len() >= MAX_OBSIDIAN_FILES {
+            break;
+        }
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -388,6 +393,12 @@ fn import_obsidian_recursive(
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("md"))
         {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_OBSIDIAN_FILE_BYTES {
+                continue;
+            }
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
@@ -555,5 +566,32 @@ mod tests {
         let out = export_skill_one_way(&good, dir.path()).expect("valid export ok");
         assert!(out.ends_with("rust-auditor/SKILL.md"));
         assert!(out.exists());
+    }
+
+    #[test]
+    fn obsidian_import_enforces_file_size_and_count_limits() {
+        let src = tempdir().expect("src tempdir");
+        let vault = tempdir().expect("vault tempdir");
+
+        // Oversized (>1 MiB) markdown file must be skipped
+        let huge = "x".repeat(MAX_OBSIDIAN_FILE_BYTES as usize + 64);
+        fs::write(src.path().join("huge.md"), huge).unwrap();
+
+        // Create MAX_OBSIDIAN_FILES + 25 small valid notes
+        for i in 0..(MAX_OBSIDIAN_FILES + 25) {
+            fs::write(
+                src.path().join(format!("note-{i:04}.md")),
+                format!("---\nid: obs-{i:04}\ntitle: Note {i}\n---\n\nbody {i}"),
+            )
+            .unwrap();
+        }
+
+        let imported = import_obsidian_folder(src.path(), vault.path()).expect("import ok");
+        assert_eq!(imported.len(), MAX_OBSIDIAN_FILES);
+        assert!(
+            !imported
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("huge.md"))
+        );
     }
 }

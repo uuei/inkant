@@ -445,11 +445,11 @@ async fn spike_b_mcp_stdio_full_protocol_e2e() {
         "resident prompts/get P50 too slow: {get_p50:.3}ms"
     );
 
-    // 10. External disk write picked up incrementally by background VaultWatcher
+    // 10. External disk write picked up incrementally by zero-polling blocking VaultWatcher
     let ext_path = dir.path().join("external-watch-test.md");
     write_atomic(
         &ext_path,
-        "---\nid: external-watch-test\ntitle: External Watch Card\nkind: prompt\n---\n\nSynced by watcher!",
+        "---\nid: external-watch-test\ntitle: External Watch Card\nkind: prompt\n---\n\nSynced by watcher! 排查并发锁竞争与 wal_fts_marker_77 故障。",
     )
     .expect("write external file");
 
@@ -478,6 +478,56 @@ async fn spike_b_mcp_stdio_full_protocol_e2e() {
     assert!(
         saw_external,
         "background VaultWatcher should incrementally refresh external vault edits"
+    );
+
+    // 11. Multi-word body full-text search MUST recall via SQLite FTS5 (`matched_fulltext: true`)
+    let fts_resp = send_rpc(
+        &mut cli_w,
+        &mut reader,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3500,
+            "method": "tools/call",
+            "params": {
+                "name": "search_prompts",
+                "arguments": { "query": "并发锁竞争 wal_fts_marker_77", "limit": 5 }
+            }
+        }),
+    )
+    .await;
+    let fts_text = fts_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("fts tool text");
+    assert!(
+        fts_text.contains("external-watch-test") && fts_text.contains("\"matched_fulltext\":true"),
+        "expected multi-word FTS5 body recall for external-watch-test, got: {fts_text}"
+    );
+
+    // 12. Verify initial startup SQLite sync populated `assets` AND `prompts/get` persisted `use_count > 0`
+    let db_path = dir.path().join(".inkant").join("cache.db");
+    let mut synced_ok = false;
+    for _ in 0..20 {
+        if let Ok(conn) = open_shadow_cache(&db_path) {
+            let asset_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
+                .unwrap_or(0);
+            let cr_uses: i64 = conn
+                .query_row(
+                    "SELECT use_count FROM assets WHERE id = 'code-review'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if asset_count >= 12 && cr_uses > 0 {
+                synced_ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        synced_ok,
+        "initial MCP boot sync must populate SQLite `assets` (>=12) and persist `prompts/get` use_count > 0"
     );
 
     let _ = cli_w.shutdown().await;
@@ -534,6 +584,27 @@ async fn spike_b_streamable_http_enforces_bearer_auth_dns_rebinding_and_body_lim
         .await
         .unwrap();
     assert_eq!(evil_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2b. Multiple Origin headers MUST return 403 Forbidden even when the first is loopback!
+    let mut multi_origin_headers = reqwest::header::HeaderMap::new();
+    multi_origin_headers.append(
+        reqwest::header::ORIGIN,
+        reqwest::header::HeaderValue::from_static("http://127.0.0.1:1420"),
+    );
+    multi_origin_headers.append(
+        reqwest::header::ORIGIN,
+        reqwest::header::HeaderValue::from_static("https://evil.example"),
+    );
+    let multi_origin = client
+        .post(&url)
+        .headers(multi_origin_headers)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&init_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_origin.status(), reqwest::StatusCode::FORBIDDEN);
 
     // 3. DNS Rebinding: spoofed Host header MUST return 403 Forbidden
     let evil_host = client
