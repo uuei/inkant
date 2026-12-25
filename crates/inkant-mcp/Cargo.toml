@@ -8,9 +8,19 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+axum.workspace = true
 inkant-core.workspace = true
 inkant-search.workspace = true
 inkant-template.workspace = true
+rand.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

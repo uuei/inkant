@@ -12,4 +12,11 @@ ib-pinyin.workspace = true
 inkant-core.workspace = true
 jieba-rs.workspace = true
 nucleo-matcher.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+criterion.workspace = true
+tempfile.workspace = true

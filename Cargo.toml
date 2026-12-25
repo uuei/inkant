@@ -28,28 +28,48 @@ all = { level = "warn", priority = -1 }
 inkant-core = { path = "crates/inkant-core" }
 inkant-search = { path = "crates/inkant-search" }
 inkant-template = { path = "crates/inkant-template" }
+inkant-llm = { path = "crates/inkant-llm" }
 inkant-mcp = { path = "crates/inkant-mcp" }
 inkant-os = { path = "crates/inkant-os" }
 inkant-security = { path = "crates/inkant-security" }
 
-# Core utilities
+# Core utilities & async runtime
 anyhow = "1.0"
+axum = "0.8"
 blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.6", features = ["derive"] }
+eventsource-stream = "0.2"
+futures-util = "0.3"
+rand = "0.10"
 regex = "1.13"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml_ng = "0.10"
 similar = "3.3"
 tempfile = "3.27"
 thiserror = "2.0"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "io-std", "io-util", "net", "process"] }
+tracing = "0.1"
+uuid = { version = "1.30", features = ["v4", "serde"] }
 
 # Domain engines
 ib-pinyin = "0.3"
 jieba-rs = "0.12"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service"] }
 minijinja = "3.1"
+notify = "9.0"
+notify-debouncer-mini = "0.8"
 nucleo-matcher = "0.3"
+rmcp = { version = "3.17", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
+scraper = "0.29"
+tiktoken-rs = "0.12"
+
+# Benchmarks
+criterion = "0.8"
 
 # Desktop (Tauri v2 stable)
 tauri = { version = "2.13", features = [] }

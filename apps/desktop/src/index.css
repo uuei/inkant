@@ -1,19 +1,23 @@
 @import "tailwindcss";
 
 :root {
-  --ink-bg: #f8f5ef;
+  --ink-bg: #f6f2ea;
   --ink-surface: #fffdf9;
-  --ink-border: rgba(30, 26, 20, 0.1);
-  --ink-fg: #1d1a16;
+  --ink-surface-elevated: #faf6ee;
+  --ink-editor-bg: #f4efe6;
+  --ink-border: rgba(30, 26, 20, 0.11);
+  --ink-fg: #1c1917;
   --ink-muted: #6e655a;
   --ink-accent: #b45309;
 }
 
 .dark {
-  --ink-bg: #0f1115;
-  --ink-surface: #161922;
-  --ink-border: rgba(255, 255, 255, 0.08);
-  --ink-fg: #eef0f4;
+  --ink-bg: #0c0e13;
+  --ink-surface: #13161f;
+  --ink-surface-elevated: #171b26;
+  --ink-editor-bg: #0f121a;
+  --ink-border: rgba(255, 255, 255, 0.09);
+  --ink-fg: #eef1f6;
   --ink-muted: #8b93a7;
   --ink-accent: #f59e0b;
 }
@@ -27,4 +31,31 @@ body,
   color: var(--ink-fg);
   font-family:
     "Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+}
+
+/* CodeMirror 6 Inkant Variable & @include Pill Highlights */
+.cm-inkant-var {
+  background-color: rgba(245, 158, 11, 0.18);
+  color: #f59e0b;
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-weight: 600;
+}
+
+:root:not(.dark) .cm-inkant-var {
+  background-color: rgba(180, 83, 9, 0.14);
+  color: #92400e;
+}
+
+.cm-inkant-include {
+  background-color: rgba(20, 184, 166, 0.18);
+  color: #2dd4bf;
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-weight: 600;
+}
+
+:root:not(.dark) .cm-inkant-include {
+  background-color: rgba(13, 148, 136, 0.14);
+  color: #0f766e;
 }

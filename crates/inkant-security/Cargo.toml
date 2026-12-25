@@ -8,5 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+keyring.workspace = true
 regex.workspace = true
 serde.workspace = true
+thiserror.workspace = true

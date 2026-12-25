@@ -1,12 +1,18 @@
 //! Core domain models, local-first Markdown + YAML frontmatter I/O,
-//! Blake3 self-write deduplication, and SQLite WAL shadow cache management.
+//! Blake3 self-write deduplication, SQLite WAL shadow cache, Time-Machine
+//! incremental snapshots, presets, and importers/exporters.
+
+pub mod importers;
+pub mod presets;
+pub mod watcher;
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
+use chrono::Utc;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -22,6 +28,8 @@ pub enum CoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Invalid frontmatter delimiter in {0}")]
     InvalidFrontmatter(PathBuf),
+    #[error("Snapshot #{0} not found")]
+    SnapshotNotFound(i64),
 }
 
 /// Unified AI asset types managed inside an Inkant vault.
@@ -33,6 +41,17 @@ pub enum AssetKind {
     Persona,
     Skill,
     Rule,
+}
+
+impl AssetKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Persona => "persona",
+            Self::Skill => "skill",
+            Self::Rule => "rule",
+        }
+    }
 }
 
 /// Interactive variable metadata rendered as visual chips in Spotlight & Studio.
@@ -79,6 +98,18 @@ pub struct PromptDoc {
     pub body: String,
     pub path: PathBuf,
     pub content_hash: String,
+}
+
+/// Time-Machine historical snapshot entry stored in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRecord {
+    pub id: i64,
+    pub asset_id: String,
+    pub content_hash: String,
+    pub body: String,
+    pub label: Option<String>,
+    pub starred: bool,
+    pub created_at: i64,
 }
 
 impl PromptDoc {
@@ -173,7 +204,9 @@ fn walk_dir(dir: &Path, docs: &mut Vec<PromptDoc>) -> Result<(), CoreError> {
             walk_dir(&path, docs)?;
         } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
             let raw = fs::read_to_string(&path)?;
-            docs.push(PromptDoc::parse_markdown(&path, &raw)?);
+            if let Ok(doc) = PromptDoc::parse_markdown(&path, &raw) {
+                docs.push(doc);
+            }
         }
     }
     Ok(())
@@ -209,9 +242,11 @@ pub fn open_shadow_cache(db_path: &Path) -> Result<Connection, CoreError> {
         fs::create_dir_all(parent)?;
     }
     let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "cache_size", -64000)?;
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS assets (
@@ -236,11 +271,94 @@ pub fn open_shadow_cache(db_path: &Path) -> Result<Connection, CoreError> {
             asset_id TEXT NOT NULL,
             content_hash TEXT NOT NULL,
             body TEXT NOT NULL,
+            label TEXT,
+            starred INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_snapshots_asset ON snapshots(asset_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS kv_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         );
         "#,
     )?;
     Ok(conn)
+}
+
+/// Records a content-addressed snapshot for `asset_id` (no-op if latest hash matches).
+pub fn record_snapshot(
+    conn: &Connection,
+    asset_id: &str,
+    body: &str,
+    label: Option<&str>,
+) -> Result<Option<i64>, CoreError> {
+    let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
+    let latest_hash: Option<String> = conn
+        .query_row(
+            "SELECT content_hash FROM snapshots WHERE asset_id = ?1 ORDER BY id DESC LIMIT 1",
+            params![asset_id],
+            |row| row.get(0),
+        )
+        .ok();
+    if latest_hash.as_deref() == Some(hash.as_str()) {
+        return Ok(None);
+    }
+    let now = Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO snapshots (asset_id, content_hash, body, label, starred, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+        params![asset_id, hash, body, label, now],
+    )?;
+    Ok(Some(conn.last_insert_rowid()))
+}
+
+/// Lists snapshots for `asset_id`, newest first.
+pub fn list_snapshots(conn: &Connection, asset_id: &str) -> Result<Vec<SnapshotRecord>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, asset_id, content_hash, body, label, starred, created_at
+         FROM snapshots WHERE asset_id = ?1 ORDER BY id DESC LIMIT 50",
+    )?;
+    let rows = stmt.query_map(params![asset_id], |row| {
+        Ok(SnapshotRecord {
+            id: row.get(0)?,
+            asset_id: row.get(1)?,
+            content_hash: row.get(2)?,
+            body: row.get(3)?,
+            label: row.get(4)?,
+            starred: row.get::<_, i64>(5)? != 0,
+            created_at: row.get(6)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+/// Marks a snapshot starred or unstarred.
+pub fn set_snapshot_starred(
+    conn: &Connection,
+    snapshot_id: i64,
+    starred: bool,
+) -> Result<(), CoreError> {
+    let changed = conn.execute(
+        "UPDATE snapshots SET starred = ?1 WHERE id = ?2",
+        params![if starred { 1 } else { 0 }, snapshot_id],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::SnapshotNotFound(snapshot_id));
+    }
+    Ok(())
+}
+
+/// Increments Frecency usage counters for `asset_id`.
+pub fn record_asset_usage(conn: &Connection, asset_id: &str) -> Result<(), CoreError> {
+    let now = Utc::now().timestamp();
+    conn.execute(
+        "UPDATE assets SET use_count = use_count + 1, last_used_at = ?2 WHERE id = ?1",
+        params![asset_id, now],
+    )?;
+    Ok(())
 }
 
 /// Represents a single line-level diff operation for Time-Machine history comparison.
@@ -307,12 +425,28 @@ mod tests {
     }
 
     #[test]
-    fn shadow_cache_enables_wal_mode() {
+    fn shadow_cache_enables_wal_and_dedups_snapshots() {
         let dir = tempdir().expect("tempdir");
         let conn = open_shadow_cache(&dir.path().join("cache.db")).expect("open cache");
         let mode: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .expect("query journal_mode");
         assert_eq!(mode.to_lowercase(), "wal");
+
+        let s1 = record_snapshot(&conn, "cr", "v1 body", Some("initial")).unwrap();
+        assert!(s1.is_some());
+        let dup = record_snapshot(&conn, "cr", "v1 body", None).unwrap();
+        assert!(dup.is_none());
+        let s2 = record_snapshot(&conn, "cr", "v2 body", Some("refined")).unwrap();
+        assert!(s2.is_some());
+
+        set_snapshot_starred(&conn, s2.unwrap(), true).unwrap();
+        let snaps = list_snapshots(&conn, "cr").unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps[0].starred);
+
+        let diff = line_diff("v1 body\n", "v2 body\n");
+        assert!(diff.iter().any(|d| d.tag == DiffTag::Delete));
+        assert!(diff.iter().any(|d| d.tag == DiffTag::Insert));
     }
 }
