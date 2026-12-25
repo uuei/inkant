@@ -576,6 +576,10 @@ fn verify_no_symlink_ancestors(target: &Path) -> Result<(), String> {
         ) {
             continue;
         }
+        #[cfg(target_os = "macos")]
+        if matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
         if let Ok(meta) = fs::symlink_metadata(&cur)
             && meta.file_type().is_symlink()
         {
