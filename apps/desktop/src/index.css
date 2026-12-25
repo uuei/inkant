@@ -1,0 +1,30 @@
+@import "tailwindcss";
+
+:root {
+  --ink-bg: #f8f5ef;
+  --ink-surface: #fffdf9;
+  --ink-border: rgba(30, 26, 20, 0.1);
+  --ink-fg: #1d1a16;
+  --ink-muted: #6e655a;
+  --ink-accent: #b45309;
+}
+
+.dark {
+  --ink-bg: #0f1115;
+  --ink-surface: #161922;
+  --ink-border: rgba(255, 255, 255, 0.08);
+  --ink-fg: #eef0f4;
+  --ink-muted: #8b93a7;
+  --ink-accent: #f59e0b;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--ink-bg);
+  color: var(--ink-fg);
+  font-family:
+    "Inter", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+}

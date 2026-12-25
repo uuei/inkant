@@ -1,0 +1,15 @@
+# Enforce consistent LF line endings across Windows, macOS, and Linux
+* text=auto eol=lf
+
+# Windows scripts must stay CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.png binary
+*.ico binary
+*.icns binary
+*.jpg binary
+*.webp binary
+*.woff2 binary

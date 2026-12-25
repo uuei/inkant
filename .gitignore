@@ -1,0 +1,36 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Tauri / Generated
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+*.dmg
+*.msi
+*.exe
+*.AppImage
+*.deb
+
+# Local Inkant shadow index & runtime caches
+.inkant/
+*.db
+*.db-shm
+*.db-wal
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+.env
+.env.local

@@ -1,0 +1,23 @@
+[package]
+name = "inkant-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "inkant"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+inkant-core.workspace = true
+inkant-mcp.workspace = true
+inkant-os.workspace = true
+inkant-search.workspace = true
+inkant-security.workspace = true
+inkant-template.workspace = true
+serde_json.workspace = true

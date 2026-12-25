@@ -1,0 +1,16 @@
+[package]
+name = "inkant-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+inkant-core.workspace = true
+inkant-search.workspace = true
+inkant-template.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

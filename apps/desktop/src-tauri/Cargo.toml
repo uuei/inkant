@@ -1,0 +1,26 @@
+[package]
+name = "inkant-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "inkant_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+inkant-core.workspace = true
+inkant-os.workspace = true
+inkant-search.workspace = true
+inkant-security.workspace = true
+inkant-template.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tauri-plugin-global-shortcut.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "inkant-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ib-pinyin.workspace = true
+inkant-core.workspace = true
+jieba-rs.workspace = true
+nucleo-matcher.workspace = true
+serde.workspace = true
