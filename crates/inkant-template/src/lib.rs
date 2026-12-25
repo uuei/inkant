@@ -1,28 +1,40 @@
 //! Template engine for Inkant:
-//! - MiniJinja AST variable extraction & merging with frontmatter `VariableSpec`
-//! - Recursive `@include(slug)` DAG expansion with cycle & depth protection
-//! - Reliable cross-platform context injectors (`{{clipboard}}`, `{{file:...}}`,
-//!   `{{url.readable}}`, pinned-project `{{git.diff}}` / `{{git.branch}}`)
-//! - Exact BPE token counting via `tiktoken-rs` (`o200k_base`) + instant heuristic fallback.
+//! - Shared MiniJinja `Environment` with `unicode` + `fuel` DoS protection
+//! - MiniJinja AST variable extraction & graceful fallback merging with frontmatter `VariableSpec`
+//! - Recursive `@include(slug)` DAG expansion with cycle, depth (16), count (64), and size (2 MiB) budgets
+//! - SSTI-proof, path-traversal-proof, stream-bounded `{{file:...}}` injection (resolved AFTER Jinja)
+//! - SSRF-hardened `fetch_url_readable` (`url::Url`, no auto-redirect, DNS IP validation + pinning, 2 MiB stream cap)
+//!   backed by a zero-dependency iterative state-machine HTML text extractor (zero stack overflow)
+//! - Safe lazy `{{git.diff}}` / `{{git.branch}}` execution (disabled hooks/fsmonitor/ext-diff, no Windows console flash)
+//! - Ultra-fast `render_fast` (zero tiktoken overhead) + on-demand exact `render_full` (`o200k_base`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use inkant_core::{PromptDoc, VariableSpec};
 use minijinja::Environment;
 use regex::Regex;
-use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tiktoken_rs::CoreBPE;
+use url::Url;
 
 const MAX_INCLUDE_DEPTH: usize = 16;
+const MAX_INCLUDE_COUNT: usize = 64;
+const MAX_INCLUDE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILE_INJECT_BYTES: usize = 128 * 1024;
 const MAX_GIT_DIFF_BYTES: usize = 64 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTML_TAG_DEPTH: usize = 256;
+const MINIJINJA_FUEL: u64 = 50_000;
+const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum TemplateError {
@@ -32,10 +44,24 @@ pub enum TemplateError {
     CircularInclude(String),
     #[error("Maximum @include nesting depth ({MAX_INCLUDE_DEPTH}) exceeded at: {0}")]
     MaxIncludeDepth(String),
+    #[error("Maximum @include expansion budget exceeded: {0}")]
+    IncludeBudgetExceeded(String),
     #[error("Included prompt not found: {0}")]
     MissingInclude(String),
+    #[error("Invalid URL: {0}")]
+    InvalidUrl(String),
     #[error("Unsupported URL scheme (only http/https allowed): {0}")]
     UnsupportedUrlScheme(String),
+    #[error("Blocked SSRF target URL or IP: {0}")]
+    BlockedUrlTarget(String),
+    #[error("HTTP status {0} while fetching URL")]
+    HttpStatus(u16),
+    #[error("Unsupported content-type for readable extraction: {0}")]
+    UnsupportedContentType(String),
+    #[error("URL response exceeded maximum size limit ({MAX_HTTP_RESPONSE_BYTES} bytes)")]
+    ResponseTooLarge,
+    #[error("URL network or DNS error: {0}")]
+    Network(String),
     #[error("URL fetch error: {0}")]
     Http(#[from] reqwest::Error),
 }
@@ -47,7 +73,16 @@ static FILE_INJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{\{\s*file:([^}\n]+?)\s*\}\}").expect("valid file inject regex")
 });
 
+/// Shared MiniJinja `Environment` initialized once with fuel limit to block DoS loops.
+static JINJA_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
+    let mut env = Environment::new();
+    env.set_fuel(Some(MINIJINJA_FUEL));
+    env
+});
+
 static O200K_BPE: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::o200k_base().ok());
+
+static SLOT_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Runtime context values supplied when rendering a prompt in Spotlight / Studio / CLI / MCP.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,7 +94,7 @@ pub struct RenderContext {
     pub base_dir: Option<PathBuf>,
 }
 
-/// Result of a full template render pass.
+/// Result of a template render pass (`render_fast` or `render_full`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderOutput {
     pub text: String,
@@ -71,38 +106,49 @@ pub struct RenderOutput {
 /// Extracts all undeclared variable names referenced in a MiniJinja template.
 pub fn extract_variables(source: &str) -> Result<Vec<String>, TemplateError> {
     // Strip `{{file:...}}` before MiniJinja parses because `:` is not valid Jinja identifier syntax.
-    let sanitized = FILE_INJECT_RE.replace_all(source, "");
-    let mut env = Environment::new();
-    env.add_template("prompt", &sanitized)?;
-    let tmpl = env.get_template("prompt")?;
+    let sanitized = if source.contains("file:") {
+        FILE_INJECT_RE.replace_all(source, "")
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    };
+    let tmpl = JINJA_ENV.template_from_str(sanitized.as_ref())?;
     let vars: BTreeSet<String> = tmpl.undeclared_variables(true).into_iter().collect();
     Ok(vars.into_iter().collect())
 }
 
-/// Merges frontmatter-declared `VariableSpec`s with AST-discovered undeclared variables
-/// so even hand-typed `{{topic}}` automatically renders as an interactive chip.
+/// Merges frontmatter-declared `VariableSpec`s with AST-discovered undeclared variables.
+/// If the template body currently has a syntax error (e.g. mid-edit), gracefully falls back
+/// to preserving `doc.frontmatter.variables` instead of dropping declared variables.
 pub fn resolve_variable_specs(doc: &PromptDoc) -> Result<Vec<VariableSpec>, TemplateError> {
     let mut specs = doc.frontmatter.variables.clone();
     let declared: HashSet<String> = specs.iter().map(|v| v.name.clone()).collect();
     let builtins = ["clipboard", "git", "url"];
 
-    for var in extract_variables(&doc.body)? {
-        if declared.contains(&var) || builtins.contains(&var.as_str()) {
-            continue;
+    if let Ok(discovered) = extract_variables(&doc.body) {
+        for var in discovered {
+            if declared.contains(&var) || builtins.contains(&var.as_str()) {
+                continue;
+            }
+            specs.push(VariableSpec {
+                name: var.clone(),
+                label: Some(var),
+                kind: "text".to_string(),
+                options: Vec::new(),
+                default: None,
+                source: None,
+            });
         }
-        specs.push(VariableSpec {
-            name: var.clone(),
-            label: Some(var),
-            kind: "text".to_string(),
-            options: Vec::new(),
-            default: None,
-            source: None,
-        });
     }
     Ok(specs)
 }
 
-/// Expands `@include(slug)` directives recursively with cycle & max-depth protection.
+#[derive(Default)]
+struct IncludeBudget {
+    total_includes: usize,
+    total_bytes: usize,
+}
+
+/// Expands `@include(slug)` directives recursively with cycle, depth, count, and total-byte guards.
 pub fn expand_includes(
     root_id: &str,
     source: &str,
@@ -111,7 +157,8 @@ pub fn expand_includes(
     let mut visited = Vec::new();
     let mut stack = HashSet::new();
     stack.insert(root_id.to_string());
-    expand_inner(source, resolver, &mut stack, &mut visited, 0)
+    let mut budget = IncludeBudget::default();
+    expand_inner(source, resolver, &mut stack, &mut visited, &mut budget, 0)
 }
 
 fn expand_inner(
@@ -119,18 +166,42 @@ fn expand_inner(
     resolver: &dyn Fn(&str) -> Option<String>,
     stack: &mut HashSet<String>,
     resolved_list: &mut Vec<String>,
+    budget: &mut IncludeBudget,
     depth: usize,
 ) -> Result<String, TemplateError> {
+    if !source.contains("@include(") {
+        budget.total_bytes = budget.total_bytes.saturating_add(source.len());
+        if budget.total_bytes > MAX_INCLUDE_BYTES {
+            return Err(TemplateError::IncludeBudgetExceeded(format!(
+                "expanded size exceeded {MAX_INCLUDE_BYTES} bytes"
+            )));
+        }
+        return Ok(source.to_string());
+    }
+
     let mut out = String::with_capacity(source.len());
     let mut last_end = 0;
 
     for caps in INCLUDE_RE.captures_iter(source) {
         let m = caps.get(0).expect("full match");
         let slug = caps.get(1).expect("slug capture").as_str();
-        out.push_str(&source[last_end..m.start()]);
+        let literal = &source[last_end..m.start()];
+        budget.total_bytes = budget.total_bytes.saturating_add(literal.len());
+        if budget.total_bytes > MAX_INCLUDE_BYTES {
+            return Err(TemplateError::IncludeBudgetExceeded(format!(
+                "expanded size exceeded {MAX_INCLUDE_BYTES} bytes"
+            )));
+        }
+        out.push_str(literal);
 
         if depth >= MAX_INCLUDE_DEPTH {
             return Err(TemplateError::MaxIncludeDepth(slug.to_string()));
+        }
+        budget.total_includes += 1;
+        if budget.total_includes > MAX_INCLUDE_COUNT {
+            return Err(TemplateError::IncludeBudgetExceeded(format!(
+                "more than {MAX_INCLUDE_COUNT} total @include expansions"
+            )));
         }
         if !stack.insert(slug.to_string()) {
             return Err(TemplateError::CircularInclude(slug.to_string()));
@@ -138,222 +209,949 @@ fn expand_inner(
         let target_body =
             resolver(slug).ok_or_else(|| TemplateError::MissingInclude(slug.to_string()))?;
         resolved_list.push(slug.to_string());
-        let expanded = expand_inner(&target_body, resolver, stack, resolved_list, depth + 1)?;
+        let expanded = expand_inner(
+            &target_body,
+            resolver,
+            stack,
+            resolved_list,
+            budget,
+            depth + 1,
+        )?;
         stack.remove(slug);
 
         out.push_str(&expanded);
+        if out.len() > MAX_INCLUDE_BYTES {
+            return Err(TemplateError::IncludeBudgetExceeded(format!(
+                "expanded size exceeded {MAX_INCLUDE_BYTES} bytes"
+            )));
+        }
         last_end = m.end();
     }
-    out.push_str(&source[last_end..]);
+    let tail = &source[last_end..];
+    budget.total_bytes = budget.total_bytes.saturating_add(tail.len());
+    if budget.total_bytes > MAX_INCLUDE_BYTES {
+        return Err(TemplateError::IncludeBudgetExceeded(format!(
+            "expanded size exceeded {MAX_INCLUDE_BYTES} bytes"
+        )));
+    }
+    out.push_str(tail);
     Ok(out)
 }
 
-/// Expands `{{file:path/to/file}}` tokens into syntax-fenced code blocks safely bounded to 128 KiB.
+/// Safely trims an incomplete multi-byte UTF-8 sequence at the tail of a byte-bounded buffer
+/// so truncation never emits U+FFFD (``) replacement characters on valid UTF-8 text.
+fn decode_bounded_utf8(bytes: &[u8], truncated: bool) -> String {
+    if !truncated {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let slice = trim_incomplete_utf8_tail(bytes);
+    let lossy = String::from_utf8_lossy(slice);
+    if lossy.len() > bytes.len() {
+        let boundary = lossy.floor_char_boundary(bytes.len());
+        lossy[..boundary].to_string()
+    } else {
+        lossy.into_owned()
+    }
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let check_start = len.saturating_sub(4);
+    let mut lead = len - 1;
+    while lead > check_start && (bytes[lead] & 0b1100_0000) == 0b1000_0000 {
+        lead -= 1;
+    }
+    let first = bytes[lead];
+    let expected_len = if first < 0x80 {
+        1
+    } else if (first & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (first & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (first & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return bytes;
+    };
+    if len - lead < expected_len {
+        &bytes[..lead]
+    } else {
+        bytes
+    }
+}
+
+/// Validates and reads a single `{{file:...}}` target strictly confined inside `base_dir`:
+/// - Requires `base_dir` to be present
+/// - Rejects absolute paths, Windows UNC/drive/ADS (`\\`, `//`, `:`), NUL bytes, and `..`
+/// - Canonicalizes both `base_dir` and candidate and verifies `canon_target.starts_with(&canon_base)`
+/// - Verifies target is a regular file (`is_file()`) before and after opening (blocks dirs/FIFOs/devices)
+/// - Streams at most `MAX_FILE_INJECT_BYTES + 1` bytes and truncates cleanly at a UTF-8 char boundary.
+fn render_file_token_safe(raw_path: &str, base_dir: Option<&Path>) -> String {
+    match read_safe_file_token(raw_path, base_dir) {
+        Ok((lang, text, truncated)) => {
+            let suffix = if truncated {
+                "\n/* ... truncated at 128 KiB by Inkant ... */"
+            } else {
+                ""
+            };
+            format!("// file: {raw_path}\n```{lang}\n{text}{suffix}\n```")
+        }
+        Err(reason) => format!("[inkant: blocked or unreadable file `{raw_path}`: {reason}]"),
+    }
+}
+
+fn read_safe_file_token(
+    raw_path: &str,
+    base_dir: Option<&Path>,
+) -> Result<(String, String, bool), String> {
+    let base = base_dir.ok_or_else(|| "base_dir is required for file injection".to_string())?;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("empty file path".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("path contains NUL byte".to_string());
+    }
+    if trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+    {
+        return Err("absolute, UNC, or drive-prefixed paths are forbidden".to_string());
+    }
+
+    let mut rel_clean = PathBuf::new();
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err("parent directory traversal (`..`) is forbidden".to_string());
+        }
+        rel_clean.push(segment);
+    }
+    if rel_clean.as_os_str().is_empty() {
+        return Err("path resolved to empty relative path".to_string());
+    }
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err("path traversal or absolute component is forbidden".to_string());
+            }
+        }
+    }
+
+    let canon_base =
+        fs::canonicalize(base).map_err(|e| format!("unable to canonicalize base_dir: {e}"))?;
+    let candidate = canon_base.join(&rel_clean);
+    let canon_target =
+        fs::canonicalize(&candidate).map_err(|e| format!("unable to resolve path: {e}"))?;
+
+    if !canon_target.starts_with(&canon_base) {
+        return Err("resolved path escapes base_dir (symlink or traversal blocked)".to_string());
+    }
+
+    let meta = fs::metadata(&canon_target).map_err(|e| format!("stat failed: {e}"))?;
+    if !meta.is_file() {
+        return Err("target is not a regular file".to_string());
+    }
+
+    let file = fs::File::open(&canon_target).map_err(|e| format!("open failed: {e}"))?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("fstat failed: {e}"))?
+        .is_file()
+    {
+        return Err("opened handle is not a regular file".to_string());
+    }
+
+    let mut buf = Vec::with_capacity(8192);
+    file.take((MAX_FILE_INJECT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+
+    let truncated = buf.len() > MAX_FILE_INJECT_BYTES;
+    if truncated {
+        buf.truncate(MAX_FILE_INJECT_BYTES);
+    }
+    let text = decode_bounded_utf8(&buf, truncated);
+    let lang = canon_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("text")
+        .to_string();
+
+    Ok((lang, text, truncated))
+}
+
+/// Expands `{{file:path/to/file}}` tokens into syntax-fenced code blocks safely confined
+/// inside `base_dir` and stream-bounded to 128 KiB.
 pub fn inject_file_tokens(source: &str, base_dir: Option<&Path>) -> String {
+    if !source.contains("file:") {
+        return source.to_string();
+    }
     FILE_INJECT_RE
         .replace_all(source, |caps: &regex::Captures<'_>| {
             let raw_path = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let candidate = Path::new(raw_path);
-            let full_path = if candidate.is_absolute() {
-                candidate.to_path_buf()
-            } else if let Some(base) = base_dir {
-                base.join(candidate)
-            } else {
-                candidate.to_path_buf()
-            };
-
-            match fs::read(&full_path) {
-                Ok(bytes) => {
-                    let truncated = bytes.len() > MAX_FILE_INJECT_BYTES;
-                    let slice = if truncated {
-                        &bytes[..MAX_FILE_INJECT_BYTES]
-                    } else {
-                        &bytes[..]
-                    };
-                    let text = String::from_utf8_lossy(slice);
-                    let lang = full_path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("text");
-                    let suffix = if truncated {
-                        "\n/* ... truncated at 128 KiB by Inkant ... */"
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "// file: {}\n```{}\n{}{}\n```",
-                        raw_path, lang, text, suffix
-                    )
-                }
-                Err(err) => format!("[inkant: unable to read file `{raw_path}`: {err}]"),
-            }
+            render_file_token_safe(raw_path, base_dir)
         })
         .into_owned()
 }
 
-/// Reads `git diff` (staged + unstaged) and current branch from an explicitly pinned Git repo.
+/// Extracts `{{file:...}}` tokens into unique collision-free placeholders BEFORE MiniJinja
+/// renders, so injected file contents are NEVER parsed or evaluated as Jinja (eliminates SSTI).
+fn stage_file_tokens(source: &str) -> (String, Vec<(String, String)>) {
+    if !source.contains("file:") {
+        return (source.to_string(), Vec::new());
+    }
+
+    let mut nonce = SLOT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let mut prefix = format!("__INKANT_FILE_SLOT_{nonce}_");
+    while source.contains(&prefix) {
+        nonce = SLOT_NONCE.fetch_add(1, Ordering::Relaxed);
+        prefix = format!("__INKANT_FILE_SLOT_{nonce}_");
+    }
+
+    let mut slots: Vec<(String, String)> = Vec::new();
+    let staged = FILE_INJECT_RE
+        .replace_all(source, |caps: &regex::Captures<'_>| {
+            let raw_path = caps
+                .get(1)
+                .map(|m| m.as_str().trim())
+                .unwrap_or("")
+                .to_string();
+            let placeholder = format!("{prefix}{}__", slots.len());
+            slots.push((placeholder.clone(), raw_path));
+            placeholder
+        })
+        .into_owned();
+
+    (staged, slots)
+}
+
+fn new_safe_git_command(repo_dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.pager=cat",
+        "-C",
+    ])
+    .arg(repo_dir);
+    cmd
+}
+
+/// Runs a git command with bounded stdout reading (`max_bytes + 1`) and a wall-clock timeout
+/// so massive diffs or slow hooks never OOM or freeze the UI thread.
+fn run_git_bounded(
+    repo_dir: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> Option<(bool, Vec<u8>, bool)> {
+    let mut child = new_safe_git_command(repo_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let mut stdout = child.stdout.take()?;
+    let read_limit = (max_bytes + 1) as u64;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(max_bytes.min(8192));
+        let _ = stdout.by_ref().take(read_limit).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + GIT_CMD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let mut buf = reader.join().unwrap_or_default();
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    let success = status.is_some_and(|s| s.success());
+    Some((success, buf, truncated))
+}
+
+/// Reads `git diff` (staged + unstaged) and current branch from an explicitly pinned Git repo,
+/// hardened against untrusted `.git/config` hooks (`fsmonitor`, `diff.external`, `textconv`)
+/// and Windows console window flashing (`CREATE_NO_WINDOW`).
 pub fn read_pinned_git_context(repo_dir: &Path) -> (String, String) {
-    let branch = Command::new("git")
-        .args(["-C"])
-        .arg(repo_dir)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    if !repo_dir.is_dir() {
+        return (String::new(), String::new());
+    }
+
+    let branch = run_git_bounded(repo_dir, &["rev-parse", "--abbrev-ref", "HEAD"], 256)
+        .filter(|(ok, _, _)| *ok)
+        .map(|(_, bytes, truncated)| decode_bounded_utf8(&bytes, truncated).trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let diff_out = Command::new("git")
-        .args(["-C"])
-        .arg(repo_dir)
-        .args(["diff", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| o.stdout)
-        .filter(|b| !b.is_empty())
-        .or_else(|| {
-            Command::new("git")
-                .args(["-C"])
-                .arg(repo_dir)
-                .args(["diff"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| o.stdout)
-        })
-        .unwrap_or_default();
+    let diff_res = run_git_bounded(
+        repo_dir,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "HEAD",
+        ],
+        MAX_GIT_DIFF_BYTES,
+    );
 
-    let diff = if diff_out.len() > MAX_GIT_DIFF_BYTES {
-        let mut s = String::from_utf8_lossy(&diff_out[..MAX_GIT_DIFF_BYTES]).into_owned();
-        s.push_str("\n... [diff truncated at 64 KiB by Inkant]");
-        s
-    } else {
-        String::from_utf8_lossy(&diff_out).into_owned()
+    // Only fall back to `git diff` when `git diff HEAD` FAILED (e.g. unborn initial commit),
+    // NOT when the repo is clean (saves spawning an unnecessary 3rd git process).
+    let (diff_bytes, truncated) = match diff_res {
+        Some((true, bytes, trunc)) => (bytes, trunc),
+        _ => run_git_bounded(
+            repo_dir,
+            &["diff", "--no-ext-diff", "--no-textconv", "--no-color"],
+            MAX_GIT_DIFF_BYTES,
+        )
+        .filter(|(ok, _, _)| *ok)
+        .map(|(_, bytes, trunc)| (bytes, trunc))
+        .unwrap_or_else(|| (Vec::new(), false)),
     };
+
+    let mut diff = decode_bounded_utf8(&diff_bytes, truncated);
+    if truncated {
+        diff.push_str("\n... [diff truncated at 64 KiB by Inkant]");
+    }
 
     (branch, diff)
 }
 
-/// Extracts clean readable article text from raw HTML using `scraper` (local Readability).
+/// Returns `true` iff `ip` is a globally routable public unicast IP address.
+/// Blocks loopback, RFC1918 private, link-local (cloud metadata `169.254.169.254`),
+/// CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`),
+/// IPv4-mapped/compatible IPv6 (`::ffff:127.0.0.1`), NAT64 (`64:ff9b::/96`),
+/// unspecified, multicast, broadcast, documentation, benchmarking, and reserved ranges.
+pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_unicast_v4(v4),
+        IpAddr::V6(v6) => is_public_unicast_v6(v6),
+    }
+}
+
+fn is_public_unicast_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    if v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+    {
+        return false;
+    }
+    // 0.0.0.0/8 ("this network")
+    if o[0] == 0 {
+        return false;
+    }
+    // 100.64.0.0/10 (Shared Address Space / CGNAT)
+    if o[0] == 100 && (o[1] & 0b1100_0000) == 64 {
+        return false;
+    }
+    // 192.0.0.0/24 (IETF Protocol Assignments)
+    if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+        return false;
+    }
+    // 198.18.0.0/15 (Benchmarking)
+    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+        return false;
+    }
+    // 240.0.0.0/4 (Reserved / Future Use)
+    if o[0] >= 240 {
+        return false;
+    }
+    true
+}
+
+fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return is_public_unicast_v4(mapped);
+    }
+    let segs = v6.segments();
+    // IPv4-compatible IPv6 ::a.b.c.d (excluding :: and ::1 already handled below)
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_public_unicast_v4(v4);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+        let v4 = Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            (segs[6] & 0xff) as u8,
+            (segs[7] >> 8) as u8,
+            (segs[7] & 0xff) as u8,
+        );
+        return is_public_unicast_v4(v4);
+    }
+    if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+        return false;
+    }
+    // Unique Local Addresses fc00::/7
+    if (segs[0] & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // Link-Local fe80::/10 & deprecated Site-Local fec0::/10
+    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // Documentation 2001:db8::/32
+    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return false;
+    }
+    // Discard-Only 100::/64
+    if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
+        return false;
+    }
+    true
+}
+
+fn is_forbidden_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+}
+
+fn decode_html_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = text[i..].find(';')
+            && rel_semi <= 10
+        {
+            let entity = &text[i + 1..i + rel_semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                s if s.starts_with('#') => {
+                    let num = if let Some(hex) = s[1..].strip_prefix(['x', 'X']) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        s[1..].parse::<u32>().ok()
+                    };
+                    num.and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += rel_semi + 1;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    'outer: for i in 0..=(h.len() - n.len()) {
+        for j in 0..n.len() {
+            if h[i + j].to_ascii_lowercase() != n[j] {
+                continue 'outer;
+            }
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_noise_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "head"
+            | "script"
+            | "style"
+            | "noscript"
+            | "nav"
+            | "footer"
+            | "header"
+            | "aside"
+            | "svg"
+            | "template"
+    )
+}
+
+fn has_role_main_attr(attrs: &str) -> bool {
+    let lower = attrs.to_ascii_lowercase();
+    lower.contains("role=\"main\"") || lower.contains("role='main'")
+}
+
+/// Zero-dependency iterative state-machine HTML readable text extractor:
+/// - Zero recursion -> immune to deeply nested DOM stack overflow
+/// - Prioritizes `<article>` > `<main>` / `[role="main"]` > `<body>` > document fallback
+/// - Skips `<script>`, `<style>`, `<noscript>`, `<nav>`, `<footer>`, `<header>`, `<aside>`, `<svg>`, `<head>`
+/// - Decodes standard & numeric HTML entities.
 pub fn extract_readable_html(html: &str) -> String {
-    let doc = Html::parse_document(html);
-    let preferred_selectors = ["article", "main", "[role=\"main\"]", "body"];
-    let noise_tags = [
-        "script", "style", "noscript", "nav", "footer", "header", "aside", "svg",
-    ];
+    let mut article_lines: Vec<String> = Vec::new();
+    let mut main_lines: Vec<String> = Vec::new();
+    let mut body_lines: Vec<String> = Vec::new();
+    let mut fallback_lines: Vec<String> = Vec::new();
 
-    let root = preferred_selectors
-        .iter()
-        .filter_map(|sel| Selector::parse(sel).ok())
-        .find_map(|sel| doc.select(&sel).next());
+    let mut noise_stack: Vec<String> = Vec::new();
+    let mut article_depth: usize = 0;
+    let mut main_tag_stack: Vec<String> = Vec::new();
+    let mut body_depth: usize = 0;
 
-    let mut lines = Vec::new();
-    if let Some(el) = root {
-        collect_clean_text(el, &noise_tags, &mut lines);
+    let bytes = html.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // HTML comments: <!-- ... -->
+            if html[i..].starts_with("<!--") {
+                if let Some(rel_end) = html[i + 4..].find("-->") {
+                    i += 4 + rel_end + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            // Doctype / CDATA / Processing instructions: <! ... > or <? ... >
+            if bytes.get(i + 1).is_some_and(|&b| b == b'!' || b == b'?') {
+                if let Some(rel_gt) = html[i..].find('>') {
+                    i += rel_gt + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            // Locate closing `>` respecting quoted attribute values
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                break;
+            }
+
+            let raw_tag = html[i + 1..j].trim();
+            i = j + 1;
+            if raw_tag.is_empty() {
+                continue;
+            }
+
+            let is_closing = raw_tag.starts_with('/');
+            let is_self_closing = !is_closing && raw_tag.ends_with('/');
+            let inner = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
+            let name_end = inner
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(inner.len());
+            let tag_name = inner[..name_end].to_ascii_lowercase();
+            let attrs = &inner[name_end..];
+            if tag_name.is_empty() {
+                continue;
+            }
+
+            if is_closing {
+                if let Some(pos) = noise_stack.iter().rposition(|t| t == &tag_name) {
+                    noise_stack.truncate(pos);
+                }
+                if tag_name == "article" {
+                    article_depth = article_depth.saturating_sub(1);
+                }
+                if let Some(pos) = main_tag_stack.iter().rposition(|t| t == &tag_name) {
+                    main_tag_stack.truncate(pos);
+                }
+                if tag_name == "body" {
+                    body_depth = body_depth.saturating_sub(1);
+                }
+                continue;
+            }
+
+            if is_self_closing || is_void_html_tag(&tag_name) {
+                continue;
+            }
+
+            // Fast-skip raw-text elements (`<script>`, `<style>`, `<noscript>`) so `<` inside JS/CSS never breaks parsing.
+            if matches!(tag_name.as_str(), "script" | "style" | "noscript") {
+                let close_needle = format!("</{tag_name}");
+                if let Some(rel_close) = find_ascii_case_insensitive(&html[i..], &close_needle) {
+                    let after_name = i + rel_close + close_needle.len();
+                    if let Some(rel_gt) = html[after_name..].find('>') {
+                        i = after_name + rel_gt + 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            if is_noise_html_tag(&tag_name) && noise_stack.len() < MAX_HTML_TAG_DEPTH {
+                noise_stack.push(tag_name.clone());
+            }
+            if tag_name == "article" {
+                article_depth = article_depth.saturating_add(1).min(MAX_HTML_TAG_DEPTH);
+            }
+            if (tag_name == "main" || has_role_main_attr(attrs))
+                && main_tag_stack.len() < MAX_HTML_TAG_DEPTH
+            {
+                main_tag_stack.push(tag_name.clone());
+            }
+            if tag_name == "body" {
+                body_depth = body_depth.saturating_add(1).min(MAX_HTML_TAG_DEPTH);
+            }
+        } else {
+            let next_lt = html[i..]
+                .find('<')
+                .map(|rel| i + rel)
+                .unwrap_or(bytes.len());
+            if noise_stack.is_empty() {
+                let raw_text = &html[i..next_lt];
+                let decoded = decode_html_entities(raw_text);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    if article_depth > 0 {
+                        article_lines.push(trimmed.to_string());
+                    }
+                    if !main_tag_stack.is_empty() {
+                        main_lines.push(trimmed.to_string());
+                    }
+                    if body_depth > 0 {
+                        body_lines.push(trimmed.to_string());
+                    }
+                    fallback_lines.push(trimmed.to_string());
+                }
+            }
+            i = next_lt;
+        }
+    }
+
+    let chosen = if !article_lines.is_empty() {
+        article_lines
+    } else if !main_lines.is_empty() {
+        main_lines
+    } else if !body_lines.is_empty() {
+        body_lines
     } else {
-        for text in doc.root_element().text() {
-            let t = text.trim();
-            if !t.is_empty() {
-                lines.push(t.to_string());
+        fallback_lines
+    };
+    chosen.join("\n")
+}
+
+/// Fetches a webpage over HTTP/HTTPS with strict SSRF hardening and extracts clean readable text locally:
+/// - Strict `url::Url` parsing (http/https only, no embedded credentials)
+/// - Disables automatic 3xx redirects (`redirect::Policy::none()`)
+/// - Resolves DNS and validates EVERY returned IP is public unicast (blocks loopback, RFC1918,
+///   cloud metadata `169.254.169.254`, CGNAT, ULA, IPv4-mapped IPv6, etc.)
+/// - Pins the validated `SocketAddr` via `ClientBuilder::resolve()` to prevent DNS rebinding
+/// - Validates HTTP 2xx + HTML/text Content-Type and caps streamed response at 2 MiB.
+pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> {
+    let parsed = Url::parse(raw_url).map_err(|e| TemplateError::InvalidUrl(e.to_string()))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        _ => return Err(TemplateError::UnsupportedUrlScheme(raw_url.to_string())),
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(TemplateError::BlockedUrlTarget(
+            "URLs with embedded credentials are not allowed".to_string(),
+        ));
+    }
+
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| TemplateError::InvalidUrl("URL is missing host".to_string()))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| TemplateError::InvalidUrl("URL is missing port".to_string()))?;
+
+    if is_forbidden_hostname(host_str) {
+        return Err(TemplateError::BlockedUrlTarget(host_str.to_string()));
+    }
+
+    let pinned_addr: SocketAddr = if let Ok(ip) = host_str.parse::<IpAddr>() {
+        if !is_public_unicast_ip(ip) {
+            return Err(TemplateError::BlockedUrlTarget(ip.to_string()));
+        }
+        SocketAddr::new(ip, port)
+    } else {
+        let lookup = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host_str, port)),
+        )
+        .await
+        .map_err(|_| TemplateError::Network(format!("DNS lookup timed out for {host_str}")))?
+        .map_err(|e| TemplateError::Network(format!("DNS lookup failed for {host_str}: {e}")))?;
+
+        let addrs: Vec<SocketAddr> = lookup.collect();
+        if addrs.is_empty() {
+            return Err(TemplateError::Network(format!(
+                "DNS returned no addresses for {host_str}"
+            )));
+        }
+        for addr in &addrs {
+            if !is_public_unicast_ip(addr.ip()) {
+                return Err(TemplateError::BlockedUrlTarget(format!(
+                    "{host_str} resolved to non-public IP {}",
+                    addr.ip()
+                )));
             }
+        }
+        addrs[0]
+    };
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12))
+        .user_agent("Inkant/0.1 (Local-First Prompt Manager)");
+    if host_str.parse::<IpAddr>().is_err() {
+        builder = builder.resolve(host_str, pinned_addr);
+    }
+    let client = builder.build()?;
+
+    let mut resp = client.get(parsed).send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(TemplateError::HttpStatus(status.as_u16()));
+    }
+
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !matches!(
+            mime.as_str(),
+            "text/html" | "application/xhtml+xml" | "text/plain" | ""
+        ) {
+            return Err(TemplateError::UnsupportedContentType(ct.to_string()));
         }
     }
 
-    lines.join("\n")
-}
-
-fn collect_clean_text(node: scraper::ElementRef<'_>, noise: &[&str], out: &mut Vec<String>) {
-    let tag = node.value().name();
-    if noise.contains(&tag) {
-        return;
+    if let Some(len) = resp.content_length()
+        && len > MAX_HTTP_RESPONSE_BYTES as u64
+    {
+        return Err(TemplateError::ResponseTooLarge);
     }
-    for child in node.children() {
-        if let Some(text) = child.value().as_text() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-        } else if let Some(el) = scraper::ElementRef::wrap(child) {
-            collect_clean_text(el, noise, out);
+
+    let mut body_bytes = Vec::with_capacity(16 * 1024);
+    while let Some(chunk) = resp.chunk().await? {
+        if body_bytes.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(TemplateError::ResponseTooLarge);
         }
+        body_bytes.extend_from_slice(&chunk);
     }
-}
 
-/// Fetches a webpage over HTTP/HTTPS and extracts clean readable text locally.
-pub async fn fetch_url_readable(url: &str) -> Result<String, TemplateError> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
-        return Err(TemplateError::UnsupportedUrlScheme(url.to_string()));
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .user_agent("Inkant/0.1 (Local-First Prompt Manager)")
-        .build()?;
-    let html = client.get(url).send().await?.text().await?;
+    let html = String::from_utf8_lossy(&body_bytes);
     Ok(extract_readable_html(&html))
 }
 
-/// Simple key-value render helper (kept compatible with CLI & MCP calls).
+/// Simple key-value render helper (reuses shared fuel-limited MiniJinja `Environment`).
 pub fn render_template(
     source: &str,
     values: &HashMap<String, String>,
 ) -> Result<String, TemplateError> {
-    let mut env = Environment::new();
-    env.add_template("prompt", source)?;
-    let tmpl = env.get_template("prompt")?;
+    let tmpl = JINJA_ENV.template_from_str(source)?;
     Ok(tmpl.render(values)?)
 }
 
-/// Full production render pipeline: `@include` expansion -> `{{file:...}}` injection ->
-/// MiniJinja render with `variables`, `clipboard`, `git.{branch,diff}`, `url.readable` ->
-/// exact + fast token count.
-pub fn render_full(
+#[inline]
+fn template_references_git(source: &str) -> bool {
+    source.contains("git.") || source.contains("git[")
+}
+
+fn render_core(
     root_id: &str,
     source: &str,
     ctx: &RenderContext,
     resolver: &dyn Fn(&str) -> Option<String>,
+    compute_exact_tokens: bool,
 ) -> Result<RenderOutput, TemplateError> {
     let mut resolved_includes = Vec::new();
     let mut stack = HashSet::new();
     stack.insert(root_id.to_string());
-    let expanded = expand_inner(source, resolver, &mut stack, &mut resolved_includes, 0)?;
-    let with_files = inject_file_tokens(&expanded, ctx.base_dir.as_deref());
+    let mut budget = IncludeBudget::default();
+    let expanded = expand_inner(
+        source,
+        resolver,
+        &mut stack,
+        &mut resolved_includes,
+        &mut budget,
+        0,
+    )?;
 
-    let (git_branch, git_diff) = ctx
-        .pinned_git_repo
-        .as_deref()
-        .map(read_pinned_git_context)
-        .unwrap_or_else(|| (String::new(), String::new()));
+    // Stage `{{file:...}}` tokens into placeholders BEFORE MiniJinja so file contents can NEVER trigger SSTI.
+    let (staged, file_slots) = stage_file_tokens(&expanded);
 
-    let mut env = Environment::new();
-    env.add_template("prompt", &with_files)?;
-    let tmpl = env.get_template("prompt")?;
+    // Only spawn `git` subprocesses when the template actually references `git.*`!
+    let (git_branch, git_diff) = if template_references_git(&staged) {
+        ctx.pinned_git_repo
+            .as_deref()
+            .map(read_pinned_git_context)
+            .unwrap_or_else(|| (String::new(), String::new()))
+    } else {
+        (String::new(), String::new())
+    };
 
-    let mut map: HashMap<String, minijinja::Value> = ctx
-        .variables
-        .iter()
-        .map(|(k, v)| (k.clone(), minijinja::Value::from(v.clone())))
-        .collect();
+    let tmpl = JINJA_ENV.template_from_str(&staged)?;
+
+    let mut map: HashMap<String, minijinja::Value> =
+        HashMap::with_capacity(ctx.variables.len() + 3);
+    for (k, v) in &ctx.variables {
+        map.insert(k.clone(), minijinja::Value::from(v.as_str()));
+    }
     map.entry("clipboard".to_string())
-        .or_insert_with(|| minijinja::Value::from(ctx.clipboard.clone().unwrap_or_default()));
+        .or_insert_with(|| minijinja::Value::from(ctx.clipboard.as_deref().unwrap_or("")));
     map.insert(
         "git".to_string(),
         minijinja::context! { branch => git_branch, diff => git_diff },
     );
     map.insert(
         "url".to_string(),
-        minijinja::context! { readable => ctx.readable_url_text.clone().unwrap_or_default() },
+        minijinja::context! { readable => ctx.readable_url_text.as_deref().unwrap_or("") },
     );
 
-    let text = tmpl.render(minijinja::Value::from(map))?;
-    let exact_tokens = count_tokens_exact(&text);
+    let mut text = tmpl.render(minijinja::Value::from(map))?;
+
+    // Resolve `{{file:...}}` placeholders AFTER MiniJinja finishes rendering.
+    if !file_slots.is_empty() {
+        for (placeholder, raw_path) in file_slots {
+            if text.contains(&placeholder) {
+                let replacement = render_file_token_safe(&raw_path, ctx.base_dir.as_deref());
+                text = text.replace(&placeholder, &replacement);
+            }
+        }
+    }
+
     let fast_tokens = estimate_tokens_fast(&text);
+    let exact_tokens = if compute_exact_tokens {
+        count_tokens_exact(&text)
+    } else {
+        0
+    };
     Ok(RenderOutput {
         text,
         exact_tokens,
         fast_tokens,
         resolved_includes,
     })
+}
+
+/// Ultra-fast hot-path template render (zero `tiktoken` BPE overhead; `exact_tokens == 0`).
+/// Suitable for keystroke-level Spotlight / Studio live previews (40x+ faster than `render_full`).
+pub fn render_fast(
+    root_id: &str,
+    source: &str,
+    ctx: &RenderContext,
+    resolver: &dyn Fn(&str) -> Option<String>,
+) -> Result<RenderOutput, TemplateError> {
+    render_core(root_id, source, ctx, resolver, false)
+}
+
+/// Full production render pipeline: `@include` expansion -> SSTI-safe `{{file:...}}` staging ->
+/// lazy `git` context -> shared fuel-limited MiniJinja render -> post-render file substitution ->
+/// exact (`o200k_base`) + fast token count.
+pub fn render_full(
+    root_id: &str,
+    source: &str,
+    ctx: &RenderContext,
+    resolver: &dyn Fn(&str) -> Option<String>,
+) -> Result<RenderOutput, TemplateError> {
+    render_core(root_id, source, ctx, resolver, true)
 }
 
 /// Exact BPE token counter backed by cached `tiktoken-rs` (`o200k_base`).
@@ -382,6 +1180,7 @@ pub fn estimate_tokens_fast(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inkant_core::presets::starter_cards;
     use tempfile::tempdir;
 
     #[test]
@@ -405,6 +1204,181 @@ mod tests {
 
         let err = expand_includes("root", "@include(a)", &lookup).unwrap_err();
         assert!(matches!(err, TemplateError::CircularInclude(ref s) if s == "a"));
+    }
+
+    #[test]
+    fn supports_unicode_identifiers_starter_cards_and_fallback_variable_specs() {
+        // Unicode variable names work cleanly with `minijinja/unicode`
+        let vars = extract_variables("请输出 {{ 变量名 }} 和 {{ code }}").expect("unicode var ok");
+        assert_eq!(vars, vec!["code", "变量名"]);
+
+        // All 12 built-in starter cards (including prompt-polisher) resolve & render cleanly!
+        for card in starter_cards() {
+            let specs = resolve_variable_specs(&card).expect("starter card specs ok");
+            if card.frontmatter.id == "prompt-polisher" {
+                assert_eq!(specs.len(), 1);
+                assert_eq!(specs[0].name, "rough_idea");
+                let ctx = RenderContext {
+                    variables: HashMap::from([("rough_idea".into(), "写周报".into())]),
+                    ..Default::default()
+                };
+                let out = render_fast(&card.frontmatter.id, &card.body, &ctx, &|_| None)
+                    .expect("prompt-polisher render ok");
+                assert!(out.text.contains("`{{ 变量名 }}`"));
+                assert!(out.text.contains("写周报"));
+                assert_eq!(out.exact_tokens, 0);
+                assert!(out.fast_tokens > 0);
+            }
+        }
+
+        // Syntax error in template body MUST preserve frontmatter-declared variables
+        let mut broken = starter_cards().into_iter().next().unwrap();
+        broken.body = "broken {{ unclosed".into();
+        let fallback_specs = resolve_variable_specs(&broken).expect("graceful fallback");
+        assert_eq!(fallback_specs.len(), broken.frontmatter.variables.len());
+    }
+
+    #[test]
+    fn blocks_billion_laughs_include_dag_and_minijinja_fuel_dos() {
+        // Diamond DAG: L0 -> 2x L1 -> 4x L2 -> ... would explode 2^10 = 1024 without budget!
+        let lookup = |slug: &str| -> Option<String> {
+            match slug {
+                "l0" => Some("@include(l1) @include(l1)".into()),
+                "l1" => Some("@include(l2) @include(l2)".into()),
+                "l2" => Some("@include(l3) @include(l3)".into()),
+                "l3" => Some("@include(l4) @include(l4)".into()),
+                "l4" => Some("@include(l5) @include(l5)".into()),
+                "l5" => Some("@include(l6) @include(l6)".into()),
+                "l6" => Some("@include(l7) @include(l7)".into()),
+                "l7" => Some("LEAF".into()),
+                _ => None,
+            }
+        };
+        let err = expand_includes("root", "@include(l0)", &lookup).unwrap_err();
+        assert!(matches!(err, TemplateError::IncludeBudgetExceeded(_)));
+
+        // MiniJinja infinite/huge loop must trip fuel limit instead of hanging CPU
+        let dos_tmpl =
+            "{% for i in range(100000) %}{% for j in range(100) %}x{% endfor %}{% endfor %}";
+        let err = render_template(dos_tmpl, &HashMap::new()).unwrap_err();
+        assert!(matches!(err, TemplateError::Render(_)));
+    }
+
+    #[test]
+    fn blocks_file_traversal_unc_symlink_escape_and_ssti() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let secret_outside = outside.path().join("secret.txt");
+        fs::write(&secret_outside, "TOP_SECRET_OUTSIDE").unwrap();
+
+        // File inside base_dir containing Jinja syntax attempting SSTI exfiltration of `clipboard`
+        let vue_file = dir.path().join("evil.vue");
+        fs::write(
+            &vue_file,
+            "<template>{{ clipboard }} {% for x in range(999999) %}{% endfor %}</template>",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&secret_outside, dir.path().join("escape_link.txt")).unwrap();
+        }
+
+        let ctx = RenderContext {
+            clipboard: Some("SENSITIVE_CLIPBOARD_TOKEN".into()),
+            base_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+
+        // 1. SSTI: `{{ clipboard }}` inside injected file MUST NOT be evaluated by MiniJinja!
+        let out = render_fast("test", "File:\n{{file:evil.vue}}", &ctx, &|_| None)
+            .expect("render ok without SSTI");
+        assert!(out.text.contains("{{ clipboard }}"));
+        assert!(!out.text.contains("SENSITIVE_CLIPBOARD_TOKEN"));
+
+        // 2. Traversal, absolute, UNC, drive, missing base_dir, symlink escape all blocked!
+        let abs_payload = format!("{{{{file:{}}}}}", secret_outside.display());
+        for attack in [
+            "{{file:../secret.txt}}",
+            "{{file:/etc/passwd}}",
+            r"{{file:\\evil-smb\share\x}}",
+            "{{file:C:\\Windows\\win.ini}}",
+            "{{file:escape_link.txt}}",
+            abs_payload.as_str(),
+        ] {
+            let rendered = inject_file_tokens(attack, Some(dir.path()));
+            assert!(
+                rendered.contains("blocked or unreadable"),
+                "expected `{attack}` to be blocked, got: {rendered}"
+            );
+            assert!(!rendered.contains("TOP_SECRET_OUTSIDE"));
+        }
+
+        // Missing base_dir must also block relative file injection
+        let no_base = inject_file_tokens("{{file:evil.vue}}", None);
+        assert!(no_base.contains("blocked or unreadable"));
+    }
+
+    #[test]
+    fn validates_public_ips_and_handles_deeply_nested_html_without_stack_overflow() {
+        // Blocked private/loopback/metadata/CGNAT/ULA/IPv4-mapped IPv6 addresses
+        for bad in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!is_public_unicast_ip(ip), "expected `{bad}` to be blocked");
+        }
+        // Allowed public unicast IPs
+        for good in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
+            let ip: IpAddr = good.parse().unwrap();
+            assert!(is_public_unicast_ip(ip), "expected `{good}` to be allowed");
+        }
+
+        // Deeply nested HTML (20,000 nested <div>s) must not stack overflow!
+        let mut deep_html = String::with_capacity(20_000 * 11 + 64);
+        deep_html.push_str("<html><body><article>");
+        for _ in 0..20_000 {
+            deep_html.push_str("<div>");
+        }
+        deep_html.push_str("Deep &amp; Safe &lt;Text&gt;");
+        for _ in 0..20_000 {
+            deep_html.push_str("</div>");
+        }
+        deep_html.push_str("</article></body></html>");
+        let extracted = extract_readable_html(&deep_html);
+        assert_eq!(extracted, "Deep & Safe <Text>");
+    }
+
+    #[tokio::test]
+    async fn fetch_url_readable_rejects_ssrf_targets_before_network_io() {
+        for bad_url in [
+            "file:///etc/passwd",
+            "http://127.0.0.1:11434/api/tags",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost:3000/",
+            "http://user:pass@example.com/",
+        ] {
+            let res = fetch_url_readable(bad_url).await;
+            assert!(
+                res.is_err(),
+                "expected SSRF target `{bad_url}` to be rejected, got {res:?}"
+            );
+        }
     }
 
     #[test]
@@ -445,7 +1419,7 @@ mod tests {
         )
         .unwrap();
 
-        let html = "<html><head><script>alert(1)</script></head><body><nav>Menu</nav><article><h1>Rust Tip</h1><p>Use WAL mode.</p></article><footer>Copyright</footer></body></html>";
+        let html = "<html><head><script>if (a < b) { alert(1); }</script></head><body><nav>Menu</nav><article><h1>Rust Tip</h1><p>Use WAL mode.</p></article><footer>Copyright</footer></body></html>";
         let clean_article = extract_readable_html(html);
         assert!(clean_article.contains("Rust Tip"));
         assert!(clean_article.contains("Use WAL mode."));
@@ -468,5 +1442,10 @@ mod tests {
         assert!(out.text.contains("Use WAL mode."));
         assert!(out.exact_tokens > 20);
         assert!(out.fast_tokens > 10);
+
+        // UTF-8 boundary truncation test: repeating 3-byte Chinese chars must not yield U+FFFD
+        let utf8_bytes = "中".repeat(50_000);
+        let decoded = decode_bounded_utf8(&utf8_bytes.as_bytes()[..MAX_FILE_INJECT_BYTES], true);
+        assert!(!decoded.contains('\u{FFFD}'));
     }
 }

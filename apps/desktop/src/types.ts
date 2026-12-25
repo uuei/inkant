@@ -47,14 +47,19 @@ export interface SearchHit {
   matched_fulltext: boolean;
 }
 
+export type SensitiveKind =
+  | "api_key"
+  | "aws_access_key"
+  | "jwt_token"
+  | "chinese_mobile"
+  | "chinese_id_card"
+  | "private_ipv4"
+  | "pem_private_key"
+  | "database_uri"
+  | (string & {});
+
 export interface SensitiveFinding {
-  kind:
-    | "api_key"
-    | "aws_access_key"
-    | "jwt_token"
-    | "chinese_mobile"
-    | "chinese_id_card"
-    | "private_ipv4";
+  kind: SensitiveKind;
   preview: string;
   byte_start: number;
   byte_end: number;
@@ -97,10 +102,18 @@ export interface PolishSuggestion {
   diagnostics: LintDiagnostic[];
 }
 
+export type ProviderKind =
+  | "openai"
+  | "anthropic"
+  | "gemini"
+  | "deepseek"
+  | "openrouter"
+  | "ollama";
+
 export interface ModelProfile {
   id: string;
   display_name: string;
-  provider: "openai" | "anthropic" | "gemini" | "deepseek" | "openrouter" | "ollama";
+  provider: ProviderKind;
   base_url: string;
   input_usd_per_million: number;
   output_usd_per_million: number;
@@ -141,6 +154,15 @@ export type McpClientTarget =
   | "cursor"
   | "antigravity"
   | "cherry-studio";
+
+export type ImportFormat = "raycast" | "cherry" | "csv" | "obsidian";
+
+export interface GitRepoPreview {
+  repo_path: string;
+  branch: string;
+  diff_bytes: number;
+  diff_preview: string;
+}
 
 export interface PinnedGitProject {
   name: string;

@@ -17,12 +17,12 @@ use inkant_core::{AssetFrontmatter, AssetKind, PromptDoc, load_vault, open_shado
 use inkant_llm::{lint_prompt, polish_prompt_local};
 use inkant_mcp::{
     McpClientTarget, McpServerConfig, generate_bearer_token, generate_client_mcp_config,
-    list_prompts, serve_http, serve_stdio,
+    list_prompts, serve_http, serve_stdio, validate_bearer_token,
 };
 use inkant_os::diagnose_os;
 use inkant_search::{SearchEngine, search_fts5};
 use inkant_security::scan_sensitive_data;
-use inkant_template::{RenderContext, render_full};
+use inkant_template::{RenderContext, render_fast, render_full};
 
 #[derive(Parser)]
 #[command(
@@ -177,7 +177,7 @@ async fn main() -> Result<()> {
             let db_path = vault.join(".inkant").join("cache.db");
             let mut conn = open_shadow_cache(&db_path)?;
             let mut engine = SearchEngine::default();
-            engine.rebuild_index(&mut conn, &docs)?;
+            engine.sync_index(&mut conn, &docs)?;
             let q = query.unwrap_or_default();
             let hits = engine.search_hybrid(&conn, &q, limit)?;
             for hit in hits {
@@ -251,9 +251,22 @@ async fn main() -> Result<()> {
                     require_bearer_token: true,
                 };
                 cfg.validate()?;
-                let token = generate_bearer_token();
+                let (token, from_env) =
+                    resolve_mcp_http_token(std::env::var("INKANT_MCP_TOKEN").ok())?;
                 eprintln!("[inkant-mcp] Loopback HTTP: http://{bind_addr}/mcp");
-                eprintln!("[inkant-mcp] Bearer Token:  {token}");
+                eprintln!(
+                    "[inkant-mcp] Security:      Host/Origin loopback-only, 1 MiB body limit, constant-time Bearer auth"
+                );
+                if from_env {
+                    eprintln!(
+                        "[inkant-mcp] Bearer Auth:   using INKANT_MCP_TOKEN from environment ({} bytes; value hidden)",
+                        token.len()
+                    );
+                } else {
+                    eprintln!(
+                        "[inkant-mcp] Bearer Token:  {token} (ephemeral 256-bit; set INKANT_MCP_TOKEN to avoid printing secrets)"
+                    );
+                }
                 serve_http(vault, cfg, token).await?;
             } else if stdio {
                 serve_stdio(vault).await?;
@@ -323,6 +336,9 @@ async fn main() -> Result<()> {
                 .iter()
                 .filter_map(|id| docs.iter().find(|d| &d.frontmatter.id == id))
                 .collect();
+            if selected.is_empty() {
+                anyhow::bail!("no matching rule assets found for ids: {ids:?}");
+            }
             let dest = export_rules_one_way(&selected, &to)?;
             println!("Exported {} rule(s) to {}", selected.len(), dest.display());
         }
@@ -343,11 +359,15 @@ async fn main() -> Result<()> {
                     report["fts5_p50_ms"], report["fts5_p95_ms"], report["fts5_p99_ms"]
                 );
                 println!(
+                    "  Template Fast   (ops/s):     {}",
+                    report["template_render_fast_ops_per_sec"]
+                );
+                println!(
                     "  Template Render (ops/s):     {}",
                     report["template_renders_per_sec"]
                 );
                 println!(
-                    "  Tiktoken Exact (ops/s):      {}",
+                    "  Tiktoken Exact  (ops/s):     {}",
                     report["tiktoken_ops_per_sec"]
                 );
             }
@@ -477,6 +497,20 @@ fn run_builtin_benchmark(count: usize) -> Result<serde_json::Value> {
         variables: vars,
         ..Default::default()
     };
+    // Template render throughput with nested @include:
+    // 1. Hot-path `render_fast` (zero tiktoken overhead)
+    let fast_iters = 5_000usize;
+    let t_fast = Instant::now();
+    for _ in 0..fast_iters {
+        let _ = render_fast("bench", tmpl_src, &ctx, &resolver)?;
+    }
+    let fast_sec = t_fast.elapsed().as_secs_f64().max(1e-6);
+    let template_render_fast_ops_per_sec = (fast_iters as f64) / fast_sec;
+
+    // 2. Warm up BPE table once so `render_full` and `count_tokens_exact` measure steady-state throughput
+    let sample_text = &docs[0].body;
+    let _ = inkant_template::count_tokens_exact(sample_text);
+
     let render_iters = 500usize;
     let t_render = Instant::now();
     for _ in 0..render_iters {
@@ -485,10 +519,7 @@ fn run_builtin_benchmark(count: usize) -> Result<serde_json::Value> {
     let render_sec = t_render.elapsed().as_secs_f64().max(1e-6);
     let template_renders_per_sec = (render_iters as f64) / render_sec;
 
-    // Exact tiktoken throughput on 1,000-char bilingual text
-    let sample_text = &docs[0].body;
-    // Warm up BPE table first
-    let _ = inkant_template::count_tokens_exact(sample_text);
+    // 3. Exact tiktoken throughput on 1,000-char bilingual text
     let tok_iters = 200usize;
     let t_tok = Instant::now();
     for _ in 0..tok_iters {
@@ -517,7 +548,72 @@ fn run_builtin_benchmark(count: usize) -> Result<serde_json::Value> {
         "fts5_p50_ms": pct(&mut fts_ms, 0.50),
         "fts5_p95_ms": pct(&mut fts_ms, 0.95),
         "fts5_p99_ms": pct(&mut fts_ms, 0.99),
+        "template_render_fast_ops_per_sec": template_render_fast_ops_per_sec.round(),
         "template_renders_per_sec": template_renders_per_sec.round(),
         "tiktoken_ops_per_sec": tiktoken_ops_per_sec.round(),
     }))
+}
+
+fn resolve_mcp_http_token(env_val: Option<String>) -> Result<(String, bool)> {
+    match env_val {
+        Some(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim().to_string();
+            validate_bearer_token(&trimmed).with_context(
+                || "INKANT_MCP_TOKEN must be at least 32 printable non-whitespace ASCII bytes",
+            )?;
+            Ok((trimmed, true))
+        }
+        _ => Ok((generate_bearer_token(), false)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_mcp_http_token_from_env_or_generates_strong_random() {
+        let (generated, from_env) = resolve_mcp_http_token(None).expect("generated ok");
+        assert!(!from_env);
+        assert!(generated.len() >= 32);
+
+        assert!(resolve_mcp_http_token(Some("too-short".into())).is_err());
+
+        let custom = "a".repeat(40);
+        let (tok, from_env) =
+            resolve_mcp_http_token(Some(format!("  {custom}  "))).expect("env ok");
+        assert!(from_env);
+        assert_eq!(tok, custom);
+    }
+
+    #[test]
+    fn builtin_benchmark_reports_fast_and_full_render_and_preserves_json_keys() {
+        let report = run_builtin_benchmark(8).expect("small bench ok");
+        for key in [
+            "docs",
+            "total_chars",
+            "cold_index_ms",
+            "hot_p50_ms",
+            "hot_p95_ms",
+            "hot_p99_ms",
+            "fts5_p50_ms",
+            "fts5_p95_ms",
+            "fts5_p99_ms",
+            "template_render_fast_ops_per_sec",
+            "template_renders_per_sec",
+            "tiktoken_ops_per_sec",
+        ] {
+            assert!(
+                report.get(key).is_some(),
+                "missing expected bench JSON key: {key}"
+            );
+        }
+        assert!(
+            report["template_render_fast_ops_per_sec"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 0.0,
+            "template_render_fast_ops_per_sec must be > 0"
+        );
+    }
 }

@@ -1,8 +1,13 @@
 //! Multi-provider async streaming LLM engine for Inkant:
 //! - Unified SSE streaming client for OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama
+//! - Globally shared `LazyLock<reqwest::Client>` with connection pooling & connect/read timeouts
+//! - Canonical lowercase `ProviderKind::keyring_account()` identifiers
+//! - Minimal borrowed-deserialization SSE delta parser + pre-allocated output buffer
 //! - Concurrent Side-by-Side Arena (`tokio::task::JoinSet`) measuring TTFT, TPS, and USD cost
 //! - Prompt Linter + Diff Polisher + Few-Shot `<example>` capture helper.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use eventsource_stream::Eventsource;
@@ -11,6 +16,17 @@ use inkant_core::{DiffLine, line_diff};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::task::JoinSet;
+
+/// Shared HTTP client across all LLM completions & Arena runs: preserves TLS session cache,
+/// HTTP/2 multiplexing, and connection pooling while guarding against connect/stream stalls.
+static LLM_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(8)
+        .build()
+        .expect("valid shared reqwest LLM client")
+});
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -33,6 +49,26 @@ pub enum ProviderKind {
     DeepSeek,
     OpenRouter,
     Ollama,
+}
+
+impl ProviderKind {
+    /// Returns the canonical lowercase OS keyring account name for this provider
+    /// (e.g. `"provider:deepseek"`, `"provider:openai"`), matching frontend IPC conventions.
+    pub fn keyring_account(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "provider:openai",
+            Self::Anthropic => "provider:anthropic",
+            Self::Gemini => "provider:gemini",
+            Self::DeepSeek => "provider:deepseek",
+            Self::OpenRouter => "provider:openrouter",
+            Self::Ollama => "provider:ollama",
+        }
+    }
+
+    /// Returns `true` when this provider requires a BYOK API key stored in the OS keyring.
+    pub fn requires_api_key(&self) -> bool {
+        !matches!(self, Self::Ollama)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,11 +206,9 @@ where
     F: FnMut(StreamDeltaEvent),
 {
     let run_id = uuid::Uuid::new_v4().to_string();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(90))
-        .build()?;
+    let client = &*LLM_HTTP_CLIENT;
 
-    if req.model.provider != ProviderKind::Ollama
+    if req.model.provider.requires_api_key()
         && req.api_key.as_deref().unwrap_or("").trim().is_empty()
     {
         return Err(LlmError::UnconfiguredProvider(
@@ -268,7 +302,7 @@ where
     }
 
     let mut stream = response.bytes_stream().eventsource();
-    let mut full_text = String::new();
+    let mut full_text = String::with_capacity(2048);
     let mut ttft_ms: Option<u64> = None;
 
     while let Some(event) = stream.next().await {
@@ -287,7 +321,7 @@ where
             on_delta(StreamDeltaEvent {
                 run_id: run_id.clone(),
                 model_id: req.model.id.clone(),
-                delta: piece,
+                delta: piece.into_owned(),
                 done: false,
             });
         }
@@ -327,25 +361,91 @@ where
     })
 }
 
-fn extract_sse_delta(provider: ProviderKind, json_str: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(json_str).ok()?;
+#[derive(Deserialize)]
+struct OpenAiChunk<'a> {
+    #[serde(default, borrow)]
+    choices: Vec<OpenAiChoice<'a>>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiChoice<'a> {
+    #[serde(default, borrow)]
+    delta: OpenAiDelta<'a>,
+}
+
+#[derive(Default, Deserialize)]
+struct OpenAiDelta<'a> {
+    #[serde(default, borrow)]
+    content: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicChunk<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    delta: Option<AnthropicDelta<'a>>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicDelta<'a> {
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiChunk<'a> {
+    #[serde(default, borrow)]
+    candidates: Vec<GeminiCandidate<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiCandidate<'a> {
+    #[serde(default, borrow)]
+    content: Option<GeminiContent<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiContent<'a> {
+    #[serde(default, borrow)]
+    parts: Vec<GeminiPart<'a>>,
+}
+
+#[derive(Deserialize)]
+struct GeminiPart<'a> {
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+fn extract_sse_delta<'a>(provider: ProviderKind, json_str: &'a str) -> Option<Cow<'a, str>> {
     match provider {
         ProviderKind::OpenAi
         | ProviderKind::DeepSeek
         | ProviderKind::OpenRouter
-        | ProviderKind::Ollama => v["choices"][0]["delta"]["content"]
-            .as_str()
-            .map(str::to_string),
+        | ProviderKind::Ollama => {
+            let chunk: OpenAiChunk<'a> = serde_json::from_str(json_str).ok()?;
+            chunk.choices.into_iter().next()?.delta.content
+        }
         ProviderKind::Anthropic => {
-            if v["type"].as_str() == Some("content_block_delta") {
-                v["delta"]["text"].as_str().map(str::to_string)
+            let chunk: AnthropicChunk<'a> = serde_json::from_str(json_str).ok()?;
+            if chunk.kind == "content_block_delta" {
+                chunk.delta?.text
             } else {
                 None
             }
         }
-        ProviderKind::Gemini => v["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .map(str::to_string),
+        ProviderKind::Gemini => {
+            let chunk: GeminiChunk<'a> = serde_json::from_str(json_str).ok()?;
+            chunk
+                .candidates
+                .into_iter()
+                .next()?
+                .content?
+                .parts
+                .into_iter()
+                .next()?
+                .text
+        }
     }
 }
 
@@ -488,6 +588,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_kind_keyring_account_is_canonical_lowercase() {
+        assert_eq!(ProviderKind::OpenAi.keyring_account(), "provider:openai");
+        assert_eq!(
+            ProviderKind::Anthropic.keyring_account(),
+            "provider:anthropic"
+        );
+        assert_eq!(ProviderKind::Gemini.keyring_account(), "provider:gemini");
+        assert_eq!(
+            ProviderKind::DeepSeek.keyring_account(),
+            "provider:deepseek"
+        );
+        assert_eq!(
+            ProviderKind::OpenRouter.keyring_account(),
+            "provider:openrouter"
+        );
+        assert_eq!(ProviderKind::Ollama.keyring_account(), "provider:ollama");
+        assert!(!ProviderKind::Ollama.requires_api_key());
+        assert!(ProviderKind::DeepSeek.requires_api_key());
+    }
+
+    #[test]
     fn calculates_cost_lints_polishes_and_appends_few_shot() {
         let profiles = default_model_profiles();
         assert!(profiles.len() >= 5);
@@ -506,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_openai_anthropic_and_gemini_sse_deltas() {
+    fn extracts_openai_anthropic_and_gemini_sse_deltas_including_escaped_newlines() {
         assert_eq!(
             extract_sse_delta(
                 ProviderKind::OpenAi,
@@ -517,11 +638,26 @@ mod tests {
         );
         assert_eq!(
             extract_sse_delta(
+                ProviderKind::DeepSeek,
+                r#"{"choices":[{"delta":{"content":"line1\n\"quoted\""}}]}"#
+            )
+            .as_deref(),
+            Some("line1\n\"quoted\"")
+        );
+        assert_eq!(
+            extract_sse_delta(
                 ProviderKind::Anthropic,
                 r#"{"type":"content_block_delta","delta":{"text":"Rust"}}"#
             )
             .as_deref(),
             Some("Rust")
+        );
+        assert_eq!(
+            extract_sse_delta(
+                ProviderKind::Anthropic,
+                r#"{"type":"message_start","delta":{"text":"ignored"}}"#
+            ),
+            None
         );
         assert_eq!(
             extract_sse_delta(

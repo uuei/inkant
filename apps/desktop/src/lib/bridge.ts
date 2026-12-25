@@ -5,14 +5,18 @@ import type {
   AssetSummary,
   CompletionResult,
   DiffLine,
+  GitRepoPreview,
+  ImportFormat,
   McpClientTarget,
   ModelProfileStatus,
   PinnedGitProject,
   PolishSuggestion,
   PromptDoc,
+  ProviderKind,
   RenderResponse,
   SearchHit,
   SensitiveFinding,
+  SensitiveKind,
   SnapshotRecord,
   Utf16Span,
   VariableSpec,
@@ -263,7 +267,7 @@ const INITIAL_STARTER_ASSETS: AssetSummary[] = [
     ],
     body: `请将下面这句大白话改造成一条高复用、低幻觉的专业提示词模板：
 - 明确角色、硬性约束、输出结构与边界处理；
-- 把需要每次替换的部分抽成 \`{{ 变量名 }}\` 占位符；
+- 把需要每次替换的部分抽成 \`{% raw %}{{ 变量名 }}{% endraw %}\` 占位符；
 - 保持精炼克制，禁止堆砌无效修饰词。
 
 原始想法：
@@ -370,7 +374,8 @@ let browserSnapshots: Record<string, SnapshotRecord[]> = {
   ],
 };
 let nextSnapshotId = 10;
-const browserStoredKeys = new Set<string>(["provider:Ollama"]);
+const browserStoredKeys = new Set<string>(["provider:ollama"]);
+const browserUsageCounts = new Map<string, number>();
 
 const DEFAULT_MODEL_PROFILES: ModelProfileStatus[] = [
   {
@@ -441,33 +446,151 @@ export function estimateTokensFast(text: string): number {
   return Math.ceil((cjk * 2) / 3) + Math.ceil(other / 4);
 }
 
+const ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
+const ASCII_WORD_RE = /^[A-Za-z0-9_]$/;
+const TOKEN_CHAR_RE = /^[A-Za-z0-9_-]$/;
+const IP_BOUNDARY_RE = /^[0-9A-Za-z.]$/;
+const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+
+function formatRedactedKind(kind: SensitiveKind): string {
+  switch (kind) {
+    case "api_key":
+      return "ApiKey";
+    case "aws_access_key":
+      return "AwsAccessKey";
+    case "jwt_token":
+      return "JwtToken";
+    case "chinese_mobile":
+      return "ChineseMobile";
+    case "chinese_id_card":
+      return "ChineseIdCard";
+    case "private_ipv4":
+      return "PrivateIpv4";
+    case "pem_private_key":
+      return "PemPrivateKey";
+    case "database_uri":
+      return "DatabaseUri";
+    default:
+      return String(kind);
+  }
+}
+
+function maskSensitivePreview(kind: SensitiveKind, raw: string): string {
+  if (kind === "pem_private_key") return "-----BEGIN PRIVATE KEY-----…";
+  if (kind === "chinese_mobile" && raw.length === 11) {
+    return `${raw.slice(0, 3)}****${raw.slice(-2)}`;
+  }
+  if (kind === "chinese_id_card" && raw.length === 18) {
+    return `${raw.slice(0, 4)}**********${raw.slice(-4)}`;
+  }
+  if (raw.length <= 8) return "***";
+  return `${raw.slice(0, 4)}…${raw.slice(-4)}`;
+}
+
 export function scanSensitiveLocal(text: string): SensitiveFinding[] {
-  const rules: Array<[SensitiveFinding["kind"], RegExp]> = [
-    ["api_key", /\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,})\b/g],
-    ["aws_access_key", /\bAKIA[0-9A-Z]{16}\b/g],
-    ["jwt_token", /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g],
-    ["chinese_mobile", /\b1[3-9]\d{9}\b/g],
-    ["private_ipv4", /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/g],
+  const rules: Array<{
+    kind: SensitiveKind;
+    re: RegExp;
+    boundary?: RegExp;
+  }> = [
+    {
+      kind: "pem_private_key",
+      re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g,
+    },
+    {
+      kind: "api_key",
+      re: /(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{10,}|LTAI[A-Za-z0-9]{16,})/g,
+      boundary: TOKEN_CHAR_RE,
+    },
+    {
+      kind: "aws_access_key",
+      re: /(?:AKIA|ASIA)[0-9A-Z]{16}/g,
+      boundary: ASCII_WORD_RE,
+    },
+    {
+      kind: "jwt_token",
+      re: /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+      boundary: TOKEN_CHAR_RE,
+    },
+    {
+      kind: "chinese_id_card",
+      re: /[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]/g,
+      boundary: ASCII_ALNUM_RE,
+    },
+    {
+      kind: "chinese_mobile",
+      re: /1[3-9]\d{9}/g,
+      boundary: ASCII_ALNUM_RE,
+    },
+    {
+      kind: "private_ipv4",
+      re: new RegExp(
+        `(?:10\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}|192\\.168\\.${IPV4_OCTET}\\.${IPV4_OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${IPV4_OCTET}\\.${IPV4_OCTET})`,
+        "g",
+      ),
+      boundary: IP_BOUNDARY_RE,
+    },
   ];
-  const out: SensitiveFinding[] = [];
-  for (const [kind, re] of rules) {
+
+  const rawHits: SensitiveFinding[] = [];
+  for (const { kind, re, boundary } of rules) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
       const raw = m[0];
-      const preview = raw.length <= 8 ? "***" : `${raw.slice(0, 4)}…${raw.slice(-4)}`;
-      out.push({ kind, preview, byte_start: m.index, byte_end: m.index + raw.length });
+      const start = m.index;
+      const end = start + raw.length;
+      if (boundary) {
+        const prev = start > 0 ? text[start - 1] : "";
+        const next = end < text.length ? text[end] : "";
+        if ((prev && boundary.test(prev)) || (next && boundary.test(next))) {
+          continue;
+        }
+      }
+      rawHits.push({
+        kind,
+        preview: maskSensitivePreview(kind, raw),
+        byte_start: start,
+        byte_end: end,
+      });
     }
   }
+
+  // Sort by earliest start, longest span first, then filter nested/overlapping matches
+  rawHits.sort((a, b) => a.byte_start - b.byte_start || b.byte_end - a.byte_end);
+  const merged: SensitiveFinding[] = [];
+  let cursor = 0;
+  for (const hit of rawHits) {
+    if (hit.byte_start < cursor) continue;
+    merged.push(hit);
+    cursor = hit.byte_end;
+  }
+  return merged;
+}
+
+export function redactSensitiveLocal(text: string): string {
+  const findings = scanSensitiveLocal(text);
+  if (findings.length === 0) return text;
+  let out = "";
+  let cursor = 0;
+  for (const f of findings) {
+    if (f.byte_start < cursor) continue;
+    out += text.slice(cursor, f.byte_start);
+    out += `[REDACTED:${formatRedactedKind(f.kind)}]`;
+    cursor = f.byte_end;
+  }
+  out += text.slice(cursor);
   return out;
 }
 
 export function extractTemplateVariablesLocal(body: string, existing: VariableSpec[]): VariableSpec[] {
   const specs = [...existing];
   const seen = new Set(specs.map((v) => v.name));
-  const re = /\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\|[^}]+)?\}\}/g;
+  // Strip {% raw %}...{% endraw %} blocks so literal examples are never treated as variables
+  const withoutRaw = body.replace(/\{%-?\s*raw\s*-?%\}[\s\S]*?\{%-?\s*endraw\s*-?%\}/g, "");
+  const re = /\{\{\s*([\p{L}_][\p{L}\p{N}_]*)\s*(?:\|[^}\n]+)?\}\}/gu;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(body)) !== null) {
+  while ((m = re.exec(withoutRaw)) !== null) {
     const name = m[1];
     if (!seen.has(name) && !["clipboard", "git", "url"].includes(name)) {
       seen.add(name);
@@ -478,22 +601,53 @@ export function extractTemplateVariablesLocal(body: string, existing: VariableSp
 }
 
 function computeLineDiffLocal(oldText: string, newText: string): DiffLine[] {
-  const oldLines = oldText.split("\n");
-  const newLines = newText.split("\n");
-  const out: DiffLine[] = [];
-  const oldSet = new Set(oldLines);
-  const newSet = new Set(newLines);
-  for (const line of oldLines) {
-    if (!newSet.has(line) && line.length > 0) {
-      out.push({ tag: "delete", text: `${line}\n` });
-    } else if (line.length > 0) {
-      out.push({ tag: "equal", text: `${line}\n` });
+  const oldLines = oldText.length === 0 ? [] : oldText.split("\n");
+  const newLines = newText.length === 0 ? [] : newText.split("\n");
+  const m = oldLines.length;
+  const n = newLines.length;
+
+  // Guard DP memory for huge inputs
+  if (m * n > 200_000) {
+    const out: DiffLine[] = [];
+    for (const line of oldLines) out.push({ tag: "delete", text: `${line}\n` });
+    for (const line of newLines) out.push({ tag: "insert", text: `${line}\n` });
+    return out;
+  }
+
+  const dp: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (oldLines[i] === newLines[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+      }
     }
   }
-  for (const line of newLines) {
-    if (!oldSet.has(line) && line.length > 0) {
-      out.push({ tag: "insert", text: `${line}\n` });
+
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (oldLines[i] === newLines[j]) {
+      out.push({ tag: "equal", text: `${oldLines[i]}\n` });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ tag: "delete", text: `${oldLines[i]}\n` });
+      i++;
+    } else {
+      out.push({ tag: "insert", text: `${newLines[j]}\n` });
+      j++;
     }
+  }
+  while (i < m) {
+    out.push({ tag: "delete", text: `${oldLines[i]}\n` });
+    i++;
+  }
+  while (j < n) {
+    out.push({ tag: "insert", text: `${newLines[j]}\n` });
+    j++;
   }
   return out;
 }
@@ -514,6 +668,7 @@ export const inkantApi = {
     const hits: SearchHit[] = [];
     for (const item of browserAssets) {
       const fm = item.doc.frontmatter;
+      const freqBoost = (browserUsageCounts.get(fm.id) ?? 0) * 50;
       if (!q) {
         hits.push({
           id: fm.id,
@@ -521,7 +676,7 @@ export const inkantApi = {
           alias: fm.alias,
           kind: fm.kind,
           tags: fm.tags,
-          score: 1,
+          score: 1 + freqBoost,
           title_highlights: [],
           matched_fulltext: false,
         });
@@ -556,7 +711,7 @@ export const inkantApi = {
           alias: fm.alias,
           kind: fm.kind,
           tags: fm.tags,
-          score,
+          score: score + freqBoost,
           title_highlights: highlights,
           matched_fulltext: matchedFulltext,
         });
@@ -616,6 +771,112 @@ export const inkantApi = {
     return doc;
   },
 
+  async deleteAsset(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("delete_asset", { id });
+      return;
+    }
+    browserAssets = browserAssets.filter((a) => a.doc.frontmatter.id !== id);
+    delete browserSnapshots[id];
+  },
+
+  async pasteAndHide(
+    text: string,
+    assetId?: string | null,
+  ): Promise<{ mode: "tauri" | "browser" }> {
+    if (isTauriRuntime()) {
+      await invoke("paste_and_hide", { text, assetId: assetId ?? null });
+      return { mode: "tauri" };
+    }
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+    } catch {
+      // Headless browser fallback
+    }
+    if (assetId) {
+      browserUsageCounts.set(assetId, (browserUsageCounts.get(assetId) ?? 0) + 1);
+    }
+    return { mode: "browser" };
+  },
+
+  async readClipboardText(): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>("read_clipboard_text");
+    }
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+        const text = await navigator.clipboard.readText();
+        return text || null;
+      }
+    } catch {
+      // Headless browser / permission denied fallback
+    }
+    return null;
+  },
+
+  async openStudioWindow(assetId?: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("open_studio_window", { assetId: assetId ?? null });
+    }
+  },
+
+  async closeStudioAndFocusSpotlight(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("close_studio_and_focus_spotlight");
+    }
+  },
+
+  async hideSpotlightWindow(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().hide();
+    } catch {
+      // Ignore if window hide is unavailable
+    }
+  },
+
+  async redactSensitive(text: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("redact_sensitive_cmd", { text });
+    }
+    return redactSensitiveLocal(text);
+  },
+
+  async readGitRepoInfo(repoPath: string): Promise<GitRepoPreview> {
+    const trimmed = repoPath.trim();
+    if (!trimmed) {
+      throw new Error("请输入有效的本地 Git 仓库路径");
+    }
+    if (isTauriRuntime()) {
+      return invoke<GitRepoPreview>("read_git_repo_info", { repoPath: trimmed });
+    }
+    const preset = DEFAULT_PINNED_GIT_PROJECTS.find((p) => p.path === trimmed);
+    const diffPreview =
+      preset?.sampleDiff ??
+      `diff --git a/README.md b/README.md\n@@ -1,2 +1,4 @@\n+# Local Preview (${trimmed})\n+// 浏览器预览模式：桌面端将直接安全读取该目录的真实 git diff`;
+    return {
+      repo_path: trimmed,
+      branch: preset?.branch ?? "main",
+      diff_bytes: new TextEncoder().encode(diffPreview).length,
+      diff_preview: diffPreview,
+    };
+  },
+
+  async fetchReadableUrl(url: string): Promise<string> {
+    const trimmed = url.trim();
+    if (!/^https?:\/\/\S+$/i.test(trimmed)) {
+      throw new Error("请输入以 http:// 或 https:// 开头的有效网页地址");
+    }
+    if (isTauriRuntime()) {
+      return invoke<string>("fetch_readable_url_cmd", { url: trimmed });
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    return `【浏览器预览抓取正文】来源：${trimmed}\n\n摘要：桌面端将通过内置反 SSRF 校验的安全抓取器提取网页干净正文并自动注入 {{ url.readable }}。`;
+  },
+
   async renderPrompt(params: {
     id: string;
     body: string;
@@ -634,26 +895,66 @@ export const inkantApi = {
         readableUrlText: params.readableUrlText ?? null,
       });
     }
+
+    // 1. Protect {% raw %}...{% endraw %} blocks from template variable expansion
+    const rawBlocks: string[] = [];
+    const sentinel = `\uE000RAW_${Date.now().toString(36)}_`;
+    let text = params.body.replace(
+      /\{%-?\s*raw\s*-?%\}([\s\S]*?)\{%-?\s*endraw\s*-?%\}/g,
+      (_, inner: string) => {
+        const idx = rawBlocks.length;
+        rawBlocks.push(inner);
+        return `${sentinel}${idx}\uE001`;
+      },
+    );
+
+    // 2. Expand @include(slug) with cycle protection
     const resolvedIncludes: string[] = [];
-    let text = params.body.replace(/@include\(([a-zA-Z0-9_\-/]+)\)/g, (_, slug: string) => {
+    const seenIncludes = new Set<string>([params.id]);
+    text = text.replace(/@include\(([a-zA-Z0-9_\-/]+)\)/g, (_, slug: string) => {
+      if (seenIncludes.has(slug)) {
+        return `[cyclic @include(${slug})]`;
+      }
       const found = browserAssets.find((a) => a.doc.frontmatter.id === slug);
       if (found) {
+        seenIncludes.add(slug);
         resolvedIncludes.push(slug);
         return found.doc.body;
       }
       return `[missing @include(${slug})]`;
     });
-    text = text.replace(/\{\{\s*git\.branch\s*\}\}/g, params.pinnedGitProject?.branch ?? "main");
-    text = text.replace(
-      /\{\{\s*git\.diff\s*\}\}/g,
-      params.pinnedGitProject?.sampleDiff ?? "// clean working tree",
-    );
-    text = text.replace(/\{\{\s*clipboard\s*\}\}/g, params.clipboard ?? "");
-    text = text.replace(/\{\{\s*url\.readable\s*\}\}/g, params.readableUrlText ?? "");
-    for (const [k, v] of Object.entries(params.variables)) {
-      const re = new RegExp(`\\{\\{\\s*${k}(?:\\s*\\|\\s*lower)?\\s*\\}\\}`, "g");
-      text = text.replace(re, v);
+
+    // 3. Single-pass substitution of {{ ... }} tokens to prevent secondary template injection
+    text = text.replace(/\{\{\s*([^}\n]+?)\s*\}\}/g, (full, expr: string) => {
+      const [rawKey, ...filters] = expr.split("|").map((s) => s.trim());
+      let resolved: string | undefined;
+      if (rawKey === "git.branch") {
+        resolved = params.pinnedGitProject?.branch ?? "main";
+      } else if (rawKey === "git.diff") {
+        resolved = params.pinnedGitProject?.sampleDiff ?? "// clean working tree";
+      } else if (rawKey === "clipboard") {
+        resolved = params.clipboard ?? "";
+      } else if (rawKey === "url.readable") {
+        resolved = params.readableUrlText ?? "";
+      } else if (Object.prototype.hasOwnProperty.call(params.variables, rawKey)) {
+        resolved = params.variables[rawKey] ?? "";
+      } else {
+        return full;
+      }
+      if (filters.includes("lower")) {
+        resolved = resolved.toLowerCase();
+      } else if (filters.includes("upper")) {
+        resolved = resolved.toUpperCase();
+      }
+      return resolved;
+    });
+
+    // 4. Restore {% raw %} blocks literally
+    if (rawBlocks.length > 0) {
+      const restoreRe = new RegExp(`${sentinel}(\\d+)\uE001`, "g");
+      text = text.replace(restoreRe, (_, i: string) => rawBlocks[Number(i)] ?? "");
     }
+
     const fast = estimateTokensFast(text);
     return {
       rendered: text,
@@ -736,16 +1037,23 @@ export const inkantApi = {
     }
     return DEFAULT_MODEL_PROFILES.map((m) => ({
       ...m,
-      has_api_key: browserStoredKeys.has(`provider:${m.profile.provider}`) || m.has_api_key,
+      has_api_key:
+        m.profile.provider === "ollama" || browserStoredKeys.has(`provider:${m.profile.provider}`),
     }));
   },
 
-  async saveProviderKey(providerKey: string, secret: string): Promise<void> {
+  async saveProviderKey(provider: ProviderKind, secret: string): Promise<void> {
+    const normalized = provider.toLowerCase() as ProviderKind;
     if (isTauriRuntime()) {
-      await invoke("save_provider_key", { providerKey, secret });
+      await invoke("save_provider_key", { provider: normalized, secret });
       return;
     }
-    if (secret.trim()) browserStoredKeys.add(providerKey);
+    const key = `provider:${normalized}`;
+    if (secret.trim()) {
+      browserStoredKeys.add(key);
+    } else {
+      browserStoredKeys.delete(key);
+    }
   },
 
   async runQuickCompletion(modelId: string, userPrompt: string): Promise<CompletionResult> {
@@ -869,34 +1177,95 @@ export const inkantApi = {
     };
   },
 
-  async importAssets(format: "raycast" | "cherry" | "csv", rawText: string): Promise<number> {
+  async exportSkill(id: string, targetDir: string): Promise<string> {
+    const cleanDir = targetDir.trim();
+    if (!cleanDir) {
+      throw new Error("请填写 Skill 目标目录（例如 ~/.claude/skills）");
+    }
     if (isTauriRuntime()) {
-      return invoke<number>("import_assets_cmd", { format, payload: rawText });
+      return invoke<string>("export_skill_cmd", { id, targetDir: cleanDir });
+    }
+    const found = browserAssets.find((a) => a.doc.frontmatter.id === id);
+    if (!found) {
+      throw new Error(`未找到技能卡片 ${id}`);
+    }
+    return `${cleanDir.replace(/[/\\]+$/, "")}/${id}/SKILL.md`;
+  },
+
+  async exportRules(ids: string[], destFile: string): Promise<string> {
+    const cleanFile = destFile.trim();
+    if (ids.length === 0) {
+      throw new Error("请至少选择一条 Rule 卡片进行导出");
+    }
+    if (!cleanFile || cleanFile.endsWith("/") || cleanFile.endsWith("\\")) {
+      throw new Error("请填写具体规则文件路径（例如 AGENTS.md 或 .cursorrules），不能传目录");
+    }
+    if (isTauriRuntime()) {
+      return invoke<string>("export_rules_cmd", { ids, destFile: cleanFile });
+    }
+    return cleanFile;
+  },
+
+  async importAssets(format: ImportFormat, rawText: string): Promise<number> {
+    const trimmed = rawText.trim();
+    if (!trimmed) {
+      throw new Error(
+        format === "obsidian" ? "请输入本地 Obsidian Markdown 目录路径" : "请先粘贴待导入内容",
+      );
+    }
+    if (isTauriRuntime()) {
+      return invoke<number>("import_assets_cmd", { format, payload: trimmed });
     }
     let count = 0;
+    if (format === "obsidian") {
+      const folderName = trimmed.split(/[/\\]/).filter(Boolean).pop() ?? "obsidian-vault";
+      await this.saveAsset({
+        id: `obsidian-${Date.now().toString(36)}`,
+        title: `Obsidian 导入示例 · ${folderName}`,
+        alias: null,
+        kind: "prompt",
+        tags: ["imported", "obsidian"],
+        description: `从本地 Obsidian 目录 ${trimmed} 同步导入（桌面端将自动扫描目录下全部 Markdown）`,
+        variables: [{ name: "topic", label: "主题", type: "text", options: [], default: "" }],
+        body: `围绕「{{ topic }}」结合笔记库内容输出结构化总结。`,
+        snapshot_label: "Obsidian 导入",
+      });
+      return 1;
+    }
     if (format === "csv") {
-      for (const line of rawText.split("\n").filter((l) => l.trim() && !l.startsWith("title,"))) {
-        const [title, alias, tags, body] = line.split(",");
-        if (!title || !body) continue;
+      for (const line of trimmed.split("\n").filter((l) => l.trim() && !l.startsWith("title,"))) {
+        const [title, alias, tags, ...rest] = line.split(",");
+        const body = rest.join(",");
+        if (!title?.trim() || !body?.trim()) continue;
         await this.saveAsset({
-          id: `csv-${Date.now()}-${count}`,
+          id: `csv-${Date.now().toString(36)}-${count}`,
           title: title.trim(),
           alias: alias?.trim() || null,
           kind: "prompt",
-          tags: (tags ?? "imported").split(";").map((s) => s.trim()).filter(Boolean),
+          tags: (tags ?? "imported")
+            .split(";")
+            .map((s) => s.trim())
+            .filter(Boolean),
           variables: [],
           body: body.trim(),
         });
         count += 1;
       }
+      if (count === 0) {
+        throw new Error("未在 CSV 中解析到有效行，请确认格式为 title,alias,tags,body");
+      }
       return count;
     }
-    const parsed = JSON.parse(rawText) as Array<Record<string, unknown>>;
-    for (const item of parsed) {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error("JSON 根节点必须是非空数组");
+    }
+    for (const item of parsed as Array<Record<string, unknown>>) {
       const title = String(item.name ?? item.title ?? "Imported Prompt");
       const body = String(item.text ?? item.prompt ?? item.content ?? "");
+      if (!body.trim()) continue;
       await this.saveAsset({
-        id: `${format}-${Date.now()}-${count}`,
+        id: `${format}-${Date.now().toString(36)}-${count}`,
         title,
         alias: typeof item.keyword === "string" ? item.keyword.replace(/^[!;/:]/, "") : null,
         kind: format === "cherry" ? "persona" : "prompt",
@@ -918,7 +1287,7 @@ export const inkantApi = {
       throw new Error("请输入标准 GitHub 仓库格式，如 owner/prompt-pack");
     }
     await this.saveAsset({
-      id: `pack-${clean.replace(/[^a-zA-Z0-9]/g, "-").toLowerCase()}`,
+      id: `pack-${clean.replace(/[^a-zA-Z0-9]/g, "-").toLowerCase().slice(0, 48)}`,
       title: `社区包示例 · ${clean}`,
       alias: "pk",
       kind: "prompt",

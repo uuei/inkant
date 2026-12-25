@@ -1,0 +1,70 @@
+{
+  "environment": {
+    "os": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "cpu_count": 4,
+    "arch": "x86_64"
+  },
+  "artifact_sizes": {
+    "cli_release_bytes": 16048376,
+    "cli_release_mb": 15.3,
+    "desktop_release_bytes": 22068088,
+    "desktop_release_mb": 21.05,
+    "frontend_dist_bytes": 861297,
+    "frontend_dist_kb": 841.11
+  },
+  "corpus_500": {
+    "cold_index_ms": 652.43,
+    "docs": 500,
+    "fts5_p50_ms": 0.921,
+    "fts5_p95_ms": 1.586,
+    "fts5_p99_ms": 1.835,
+    "hot_p50_ms": 0.253,
+    "hot_p95_ms": 0.547,
+    "hot_p99_ms": 0.583,
+    "template_renders_per_sec": 2020.0,
+    "tiktoken_ops_per_sec": 3784.0,
+    "total_chars": 616938
+  },
+  "corpus_2000": {
+    "cold_index_ms": 1115.09,
+    "docs": 2000,
+    "fts5_p50_ms": 3.335,
+    "fts5_p95_ms": 5.85,
+    "fts5_p99_ms": 6.354,
+    "hot_p50_ms": 0.986,
+    "hot_p95_ms": 1.802,
+    "hot_p99_ms": 1.975,
+    "template_renders_per_sec": 2177.0,
+    "tiktoken_ops_per_sec": 3845.0,
+    "total_chars": 2467750
+  },
+  "corpus_5000": {
+    "cold_index_ms": 2139.62,
+    "docs": 5000,
+    "fts5_p50_ms": 8.014,
+    "fts5_p95_ms": 14.275,
+    "fts5_p99_ms": 15.101,
+    "hot_p50_ms": 1.762,
+    "hot_p95_ms": 4.381,
+    "hot_p99_ms": 4.83,
+    "template_renders_per_sec": 2094.0,
+    "tiktoken_ops_per_sec": 3722.0,
+    "total_chars": 6169375
+  },
+  "process_and_mcp": {
+    "cli": {
+      "cli_doctor_p50_ms": 4.814,
+      "cli_doctor_p95_ms": 5.425,
+      "cli_peak_rss_mb": 10.38
+    },
+    "mcp": {
+      "cold_start_to_initialize_ms": 5.011,
+      "initialize_rpc_ms": 4.258,
+      "prompts_list_ms": 0.875,
+      "prompts_get_ms": 33.933,
+      "search_tool_p50_ms": 78.442,
+      "search_tool_p95_ms": 79.863,
+      "mcp_peak_rss_mb": 9.01
+    }
+  }
+}

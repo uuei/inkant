@@ -11,6 +11,15 @@ CLI_BIN="$ROOT/target/release/inkant"
 DESKTOP_BIN="$ROOT/target/release/inkant-desktop"
 CLI_SIZE_BYTES=$(stat -c%s "$CLI_BIN")
 DESKTOP_SIZE_BYTES=$(stat -c%s "$DESKTOP_BIN")
+CLI_GZ_BYTES=$(gzip -9 -c "$CLI_BIN" | wc -c)
+DESKTOP_GZ_BYTES=$(gzip -9 -c "$DESKTOP_BIN" | wc -c)
+if command -v xz >/dev/null 2>&1; then
+  DESKTOP_XZ_BYTES=$(xz -6 -c "$DESKTOP_BIN" | wc -c)
+  CLI_XZ_BYTES=$(xz -6 -c "$CLI_BIN" | wc -c)
+else
+  DESKTOP_XZ_BYTES=0
+  CLI_XZ_BYTES=0
+fi
 DIST_SIZE_BYTES=$(du -sb "$ROOT/apps/desktop/dist" | awk '{print $1}')
 
 echo "=== 2. Running 500 / 2,000 / 5,000 bilingual doc search & template benchmarks ==="
@@ -36,8 +45,12 @@ data = {
     "artifact_sizes": {
         "cli_release_bytes": int("$CLI_SIZE_BYTES"),
         "cli_release_mb": round(int("$CLI_SIZE_BYTES") / (1024*1024), 2),
+        "cli_gzip_mb": round(int("$CLI_GZ_BYTES") / (1024*1024), 2),
+        "cli_xz_mb": round(int("$CLI_XZ_BYTES") / (1024*1024), 2) if int("$CLI_XZ_BYTES") else None,
         "desktop_release_bytes": int("$DESKTOP_SIZE_BYTES"),
         "desktop_release_mb": round(int("$DESKTOP_SIZE_BYTES") / (1024*1024), 2),
+        "desktop_gzip_mb": round(int("$DESKTOP_GZ_BYTES") / (1024*1024), 2),
+        "desktop_xz_mb": round(int("$DESKTOP_XZ_BYTES") / (1024*1024), 2) if int("$DESKTOP_XZ_BYTES") else None,
         "frontend_dist_bytes": int("$DIST_SIZE_BYTES"),
         "frontend_dist_kb": round(int("$DIST_SIZE_BYTES") / 1024, 2),
     },

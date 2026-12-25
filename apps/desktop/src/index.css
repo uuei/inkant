@@ -1,6 +1,8 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  color-scheme: light;
   --ink-bg: #f6f2ea;
   --ink-surface: #fffdf9;
   --ink-surface-elevated: #faf6ee;
@@ -12,6 +14,7 @@
 }
 
 .dark {
+  color-scheme: dark;
   --ink-bg: #0c0e13;
   --ink-surface: #13161f;
   --ink-surface-elevated: #171b26;

@@ -12,10 +12,11 @@ inkant-core.workspace = true
 minijinja.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-scraper.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tiktoken-rs.workspace = true
+tokio.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -33,10 +33,10 @@ export function OnboardingPlayground({ onComplete }: OnboardingPlaygroundProps) 
     >
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <Sparkles className="h-5 w-5 text-amber-500" />
+          <Sparkles className="h-5 w-5 text-amber-700 dark:text-amber-400" />
           <h2 className="text-base font-bold">10 秒试射靶场 · 零黑话体验 Inkant</h2>
         </div>
-        <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 font-mono text-xs text-amber-500">
+        <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 font-mono text-xs font-semibold text-amber-700 dark:text-amber-400">
           步骤 {step} / 3
         </span>
       </div>
@@ -53,7 +53,11 @@ export function OnboardingPlayground({ onComplete }: OnboardingPlaygroundProps) 
           style={step !== 1 ? { borderColor: "var(--ink-border)" } : undefined}
         >
           <div className="text-xs font-semibold">
-            ① 敲短别名 <kbd className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-amber-500">rs</kbd>（或点快速填入）秒中「地道职场沟通润色」
+            ① 敲短别名{" "}
+            <kbd className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-amber-700 dark:text-amber-400">
+              rs
+            </kbd>
+            （或点快速填入）秒中「地道职场沟通润色」
           </div>
           <div className="mt-2 flex gap-2">
             <input
@@ -114,10 +118,10 @@ export function OnboardingPlayground({ onComplete }: OnboardingPlaygroundProps) 
           className="rounded-xl border p-4"
           style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-editor-bg)" }}
         >
-          <div className="mb-1.5 flex items-center justify-between text-[11px] opacity-65">
+          <div className="mb-1.5 flex items-center justify-between text-[11px] opacity-70">
             <span>模拟目标软件输入框（微信 / Cursor / 浏览器）</span>
             {step === 3 && (
-              <span className="flex items-center gap-1 font-medium text-emerald-500">
+              <span className="flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 18ms 无损回填成功
               </span>
