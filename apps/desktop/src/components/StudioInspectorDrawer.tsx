@@ -288,7 +288,13 @@ export function StudioInspectorDrawer({
               <div className="space-y-2">
                 {normalizedCosts.map((item) => {
                   const barPct = item.per1kUsd === 0 ? 4 : Math.max(8, Math.round((item.per1kUsd / maxPer1k) * 100));
-                  const ctxPct = Math.max(0.1, item.contextRatio * 100);
+                  const rawCtxPct = item.contextRatio * 100;
+                  const ctxLabel =
+                    rawCtxPct <= 0
+                      ? "0%"
+                      : rawCtxPct < 0.1
+                        ? "<0.1%"
+                        : `${rawCtxPct.toFixed(2)}%`;
                   return (
                     <div
                       key={item.modelId}
@@ -324,8 +330,7 @@ export function StudioInspectorDrawer({
                       >
                         <span>千次调用: ${item.per1kUsd.toFixed(4)}</span>
                         <span>
-                          窗口占用: {ctxPct < 0.1 ? "<0.1" : ctxPct.toFixed(2)}% (
-                          {Math.round(item.contextWindow / 1000)}K)
+                          窗口占用: {ctxLabel} ({Math.round(item.contextWindow / 1000)}K)
                         </span>
                       </div>
                     </div>

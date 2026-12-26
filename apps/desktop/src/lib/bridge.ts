@@ -99,12 +99,26 @@ export function estimateTokensFast(text: string): number {
   return Math.ceil((cjk * 2) / 3) + Math.ceil(other / 4);
 }
 
-const ASCII_ALNUM_DOT_RE = /^[0-9A-Za-z.]$/;
 const ASCII_ALNUM_RE = /^[A-Za-z0-9]$/;
 const ASCII_WORD_RE = /^[A-Za-z0-9_]$/;
 const TOKEN_CHAR_RE = /^[A-Za-z0-9_-]$/;
 const IPV4_OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
 const UTF8_ENCODER = new TextEncoder();
+
+/** Matches Rust `inkant_security::is_valid_numeric_boundary`: permits sentence-ending dots (`192.168.1.42.`) while rejecting decimals/versions (`10.0.0.1.99`, `v1.10.2.3.4`, `0.13800138000`). */
+function isValidNumericBoundary(text: string, start: number, end: number): boolean {
+  if (start > 0) {
+    const prev = text[start - 1];
+    if (ASCII_ALNUM_RE.test(prev)) return false;
+    if (prev === "." && start > 1 && ASCII_ALNUM_RE.test(text[start - 2])) return false;
+  }
+  if (end < text.length) {
+    const next = text[end];
+    if (ASCII_ALNUM_RE.test(next)) return false;
+    if (next === "." && end + 1 < text.length && ASCII_ALNUM_RE.test(text[end + 1])) return false;
+  }
+  return true;
+}
 
 function formatRedactedKind(kind: SensitiveKind): string {
   switch (kind) {
@@ -156,10 +170,11 @@ export function scanSensitiveLocal(text: string): SensitiveFinding[] {
     re: RegExp;
     prevBoundary?: RegExp;
     nextBoundary?: RegExp;
+    numericBoundary?: boolean;
   }> = [
     {
       kind: "private_key",
-      re: /-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----(?:[\s\S]*?-----END (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----|(?:[ \t]*\r?\n[A-Za-z0-9+/=]{16,})+)?/g,
+      re: /-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----(?:[\s\S]*?-----END (?:(?:RSA|EC|DSA|OPENSSH|PGP|ENCRYPTED) )?PRIVATE KEY-----|(?:[ \t]*\r?\n[A-Za-z0-9+/=]{2,})+)?/g,
     },
     {
       kind: "database_url",
@@ -193,8 +208,7 @@ export function scanSensitiveLocal(text: string): SensitiveFinding[] {
     {
       kind: "chinese_mobile",
       re: /1[3-9]\d{9}/g,
-      prevBoundary: ASCII_ALNUM_DOT_RE,
-      nextBoundary: ASCII_ALNUM_DOT_RE,
+      numericBoundary: true,
     },
     {
       kind: "private_ipv4",
@@ -202,19 +216,21 @@ export function scanSensitiveLocal(text: string): SensitiveFinding[] {
         `(?:10\\.${IPV4_OCTET}\\.${IPV4_OCTET}\\.${IPV4_OCTET}|192\\.168\\.${IPV4_OCTET}\\.${IPV4_OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${IPV4_OCTET}\\.${IPV4_OCTET})`,
         "g",
       ),
-      prevBoundary: ASCII_ALNUM_DOT_RE,
-      nextBoundary: ASCII_ALNUM_DOT_RE,
+      numericBoundary: true,
     },
   ];
 
   const rawHits: Array<SensitiveFinding & { utf16_start: number; utf16_end: number }> = [];
-  for (const { kind, re, prevBoundary, nextBoundary } of rules) {
+  for (const { kind, re, prevBoundary, nextBoundary, numericBoundary } of rules) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(text)) !== null) {
       const raw = m[0];
       const start = m.index;
       const end = start + raw.length;
+      if (numericBoundary && !isValidNumericBoundary(text, start, end)) {
+        continue;
+      }
       if (prevBoundary) {
         const prev = start > 0 ? text[start - 1] : "";
         if (prev && prevBoundary.test(prev)) continue;

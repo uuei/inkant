@@ -1,5 +1,6 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ChevronDown,
@@ -11,6 +12,12 @@ import {
   X,
 } from "lucide-react";
 import type { AssetKind, VariableSpec } from "../types";
+
+export const VALID_VAR_NAME_RE = /^[\p{L}_][\p{L}\p{N}_]*$/u;
+
+export function isValidVarName(name: string): boolean {
+  return VALID_VAR_NAME_RE.test(name.trim());
+}
 
 interface VariableMetaBarProps {
   kind: AssetKind;
@@ -58,9 +65,38 @@ export function VariableMetaBar({
   onInsertVarInBody,
 }: VariableMetaBarProps) {
   const [expanded, setExpanded] = useState(false);
-  const [optionDrafts, setOptionDrafts] = useState<Record<number, string>>({});
+
+  // Stable per-row client keys so renaming v.name NEVER unmounts inputs or drops focus (#54 P1-1)
+  const nextRowIdRef = useRef(1);
+  const rowKeysRef = useRef<string[]>([]);
+  while (rowKeysRef.current.length < variables.length) {
+    rowKeysRef.current.push(`row-${nextRowIdRef.current++}`);
+  }
+  if (rowKeysRef.current.length > variables.length) {
+    rowKeysRef.current = rowKeysRef.current.slice(0, variables.length);
+  }
+
+  const [optionDrafts, setOptionDrafts] = useState<Record<string, string>>({});
 
   const unusedSet = useMemo(() => new Set(unusedVars), [unusedVars]);
+
+  const nameCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const v of variables) {
+      const n = v.name.trim();
+      if (n) map.set(n, (map.get(n) ?? 0) + 1);
+    }
+    return map;
+  }, [variables]);
+
+  const hasInvalidOrDupVars = useMemo(
+    () =>
+      variables.some((v) => {
+        const n = v.name.trim();
+        return !isValidVarName(n) || (nameCounts.get(n) ?? 0) > 1;
+      }),
+    [nameCounts, variables],
+  );
 
   const updateVarAt = (idx: number, patch: Partial<VariableSpec>) => {
     const next = variables.map((v, i) => (i === idx ? { ...v, ...patch } : v));
@@ -68,12 +104,26 @@ export function VariableMetaBar({
   };
 
   const removeVarAt = (idx: number) => {
+    const removedKey = rowKeysRef.current[idx];
+    rowKeysRef.current = rowKeysRef.current.filter((_, i) => i !== idx);
+    if (removedKey) {
+      setOptionDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[removedKey];
+        return copy;
+      });
+    }
     onChangeVariables(variables.filter((_, i) => i !== idx));
   };
 
   const moveVar = (idx: number, dir: -1 | 1) => {
     const target = idx + dir;
     if (target < 0 || target >= variables.length) return;
+    const keysNext = [...rowKeysRef.current];
+    const [movedKey] = keysNext.splice(idx, 1);
+    keysNext.splice(target, 0, movedKey);
+    rowKeysRef.current = keysNext;
+
     const next = [...variables];
     const [item] = next.splice(idx, 1);
     next.splice(target, 0, item);
@@ -91,6 +141,7 @@ export function VariableMetaBar({
     } else if (variables.some((v) => v.name === base)) {
       return;
     }
+    rowKeysRef.current = [...rowKeysRef.current, `row-${nextRowIdRef.current++}`];
     onChangeVariables([
       ...variables,
       {
@@ -106,15 +157,15 @@ export function VariableMetaBar({
     setExpanded(true);
   };
 
-  const addOptionToVar = (idx: number) => {
-    const raw = (optionDrafts[idx] ?? "").trim();
+  const addOptionToVar = (idx: number, rowKey: string) => {
+    const raw = (optionDrafts[rowKey] ?? "").trim();
     if (!raw) return;
     const current = variables[idx];
     if (!current) return;
     if (!current.options.includes(raw)) {
       updateVarAt(idx, { options: [...current.options, raw] });
     }
-    setOptionDrafts((prev) => ({ ...prev, [idx]: "" }));
+    setOptionDrafts((prev) => ({ ...prev, [rowKey]: "" }));
   };
 
   return (
@@ -208,18 +259,25 @@ export function VariableMetaBar({
           onClick={() => setExpanded((e) => !e)}
           className="ink-btn shrink-0 px-2 py-0.5 text-[11px] font-medium"
           style={
-            expanded || undeclaredVars.length > 0
+            hasInvalidOrDupVars
               ? {
-                  borderColor: "var(--ink-accent-border)",
-                  backgroundColor: expanded ? "var(--ink-accent-soft)" : undefined,
-                  color: "var(--ink-accent-fg)",
+                  borderColor: "var(--ink-danger)",
+                  backgroundColor: "var(--ink-danger-soft)",
+                  color: "var(--ink-danger-fg)",
                 }
-              : undefined
+              : expanded || undeclaredVars.length > 0
+                ? {
+                    borderColor: "var(--ink-accent-border)",
+                    backgroundColor: expanded ? "var(--ink-accent-soft)" : undefined,
+                    color: "var(--ink-accent-fg)",
+                  }
+                : undefined
           }
         >
           <SlidersHorizontal className="h-3 w-3" />
           <span className="ink-num">变量 ({variables.length})</span>
-          {undeclaredVars.length > 0 && (
+          {hasInvalidOrDupVars && <AlertTriangle className="h-3 w-3" />}
+          {!hasInvalidOrDupVars && undeclaredVars.length > 0 && (
             <span
               className="ink-num rounded-[3px] px-1 text-[9.5px] font-bold"
               style={{
@@ -245,7 +303,6 @@ export function VariableMetaBar({
             backgroundColor: "var(--ink-surface-0)",
           }}
         >
-          {/* Auto-detected undeclared variables banner */}
           {undeclaredVars.length > 0 && (
             <div
               className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-[11px]"
@@ -274,7 +331,10 @@ export function VariableMetaBar({
           )}
 
           {variables.length === 0 ? (
-            <div className="flex items-center justify-between py-1 text-[11.5px]" style={{ color: "var(--ink-fg-muted)" }}>
+            <div
+              className="flex items-center justify-between py-1 text-[11.5px]"
+              style={{ color: "var(--ink-fg-muted)" }}
+            >
               <span>暂未声明变量胶囊（在正文写入 {"{{ topic }}"} 或手动新建）</span>
               <button
                 type="button"
@@ -289,17 +349,27 @@ export function VariableMetaBar({
           ) : (
             <div className="space-y-2">
               {variables.map((v, idx) => {
-                const isUnused = unusedSet.has(v.name);
+                const rowKey = rowKeysRef.current[idx] ?? `row-fallback-${idx}`;
+                const trimmedName = v.name.trim();
+                const invalidName = !isValidVarName(trimmedName);
+                const duplicateName = !invalidName && (nameCounts.get(trimmedName) ?? 0) > 1;
+                const isUnused = !invalidName && unusedSet.has(trimmedName);
+
                 return (
                   <div
-                    key={`${idx}-${v.name}`}
-                    data-testid={`var-editor-row-${v.name}`}
+                    key={rowKey}
+                    data-testid={`var-editor-row-${v.name || idx}`}
                     className="ink-panel space-y-2 rounded-[6px] p-2.5"
-                    style={{ backgroundColor: "var(--ink-surface-2)" }}
+                    style={{
+                      backgroundColor: "var(--ink-surface-2)",
+                      borderColor:
+                        invalidName || duplicateName ? "var(--ink-danger)" : "var(--ink-border)",
+                    }}
                   >
                     <div className="flex flex-wrap items-center gap-1.5">
                       <input
                         aria-label="变量名"
+                        data-testid={`var-name-input-${idx}`}
                         value={v.name}
                         onChange={(e) =>
                           updateVarAt(idx, {
@@ -308,6 +378,14 @@ export function VariableMetaBar({
                         }
                         placeholder="变量名"
                         className="ink-input w-24 px-2 py-1 font-mono text-[11px]"
+                        style={
+                          invalidName || duplicateName
+                            ? {
+                                borderColor: "var(--ink-danger)",
+                                color: "var(--ink-danger-fg)",
+                              }
+                            : undefined
+                        }
                       />
                       <input
                         aria-label="显示标签"
@@ -360,7 +438,10 @@ export function VariableMetaBar({
                         className="ink-input min-w-[90px] flex-1 px-2 py-1 text-[11px]"
                       />
 
-                      <label className="flex cursor-pointer items-center gap-1.5 text-[10.5px]" style={{ color: "var(--ink-fg-muted)" }}>
+                      <label
+                        className="flex cursor-pointer items-center gap-1.5 text-[10.5px]"
+                        style={{ color: "var(--ink-fg-muted)" }}
+                      >
                         <span>记住上次</span>
                         <button
                           type="button"
@@ -404,12 +485,30 @@ export function VariableMetaBar({
                       </div>
                     </div>
 
+                    {(invalidName || duplicateName) && (
+                      <div
+                        data-testid={`var-name-error-${idx}`}
+                        className="flex items-center gap-1.5 text-[10.5px]"
+                        style={{ color: "var(--ink-danger-fg)" }}
+                      >
+                        <AlertTriangle className="h-3 w-3 shrink-0" />
+                        <span>
+                          {invalidName
+                            ? "变量名必须是合法标识符（字母/汉字/下划线开头，不含连字符或符号）"
+                            : `变量名「${trimmedName}」与其它胶囊重复，请修改为唯一名称`}
+                        </span>
+                      </div>
+                    )}
+
                     {isUnused && (
-                      <div className="flex items-center justify-between text-[10.5px]" style={{ color: "var(--ink-accent-fg)" }}>
-                        <span>正文中尚未使用 {`{{ ${v.name} }}`}</span>
+                      <div
+                        className="flex items-center justify-between text-[10.5px]"
+                        style={{ color: "var(--ink-accent-fg)" }}
+                      >
+                        <span>正文中尚未使用 {`{{ ${trimmedName} }}`}</span>
                         <button
                           type="button"
-                          onClick={() => onInsertVarInBody(v.name)}
+                          onClick={() => onInsertVarInBody(trimmedName)}
                           className="underline hover:opacity-80"
                         >
                           插入到光标处
@@ -449,14 +548,21 @@ export function VariableMetaBar({
                         ))}
                         <div className="flex items-center gap-1">
                           <input
-                            value={optionDrafts[idx] ?? ""}
+                            value={optionDrafts[rowKey] ?? ""}
                             onChange={(e) =>
-                              setOptionDrafts((prev) => ({ ...prev, [idx]: e.target.value }))
+                              setOptionDrafts((prev) => ({ ...prev, [rowKey]: e.target.value }))
                             }
                             onKeyDown={(e) => {
-                              if (e.key === "Enter") {
+                              const native = e.nativeEvent as globalThis.KeyboardEvent & {
+                                keyCode?: number;
+                              };
+                              if (
+                                e.key === "Enter" &&
+                                !native.isComposing &&
+                                native.keyCode !== 229
+                              ) {
                                 e.preventDefault();
-                                addOptionToVar(idx);
+                                addOptionToVar(idx, rowKey);
                               }
                             }}
                             placeholder="新选项 + 回车"
@@ -464,7 +570,7 @@ export function VariableMetaBar({
                           />
                           <button
                             type="button"
-                            onClick={() => addOptionToVar(idx)}
+                            onClick={() => addOptionToVar(idx, rowKey)}
                             className="ink-btn px-1.5 py-0.5 text-[10.5px]"
                           >
                             <Plus className="h-2.5 w-2.5" />

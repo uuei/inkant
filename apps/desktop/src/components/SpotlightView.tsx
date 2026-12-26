@@ -357,6 +357,8 @@ export function SpotlightView({
       });
   }, []);
 
+  const pendingSelectAssetIdRef = useRef<string | null>(null);
+
   // Search assets with filter + monotonic request guard
   useEffect(() => {
     const reqId = ++searchReqIdRef.current;
@@ -367,12 +369,20 @@ export function SpotlightView({
         if (reqId !== searchReqIdRef.current) return;
         searchPendingRef.current = false;
         setHits(res);
-        setSelectedIndex(0);
+        const pendingId = pendingSelectAssetIdRef.current;
+        if (pendingId) {
+          pendingSelectAssetIdRef.current = null;
+          const foundIdx = res.findIndex((h) => h.id === pendingId);
+          setSelectedIndex(foundIdx >= 0 ? foundIdx : 0);
+        } else {
+          setSelectedIndex(0);
+        }
         setSearchError(null);
       })
       .catch((err) => {
         if (reqId !== searchReqIdRef.current) return;
         searchPendingRef.current = false;
+        pendingSelectAssetIdRef.current = null;
         setHits([]);
         setSelectedIndex(0);
         setSearchError(String(err));
@@ -503,10 +513,11 @@ export function SpotlightView({
   const hideSpotlightAndResetRef = useRef(hideSpotlightAndReset);
   hideSpotlightAndResetRef.current = hideSpotlightAndReset;
 
-  // Initial sync + resident window re-show handling + Git auto-refresh on Tauri
+  // Initial sync + resident window re-show / hide handling + Git auto-refresh on Tauri
   useEffect(() => {
     let disposed = false;
     let unlistenShown: (() => void) | null = null;
+    let unlistenHidden: (() => void) | null = null;
 
     syncClipboard(false);
     refreshModels();
@@ -518,11 +529,8 @@ export function SpotlightView({
       if (disposed) return;
       const shouldResetFocus = alwaysFocusSearch || wasHiddenOrResetRef.current;
       if (shouldResetFocus) {
+        resetTransientSessionState();
         wasHiddenOrResetRef.current = false;
-        editedClipboardVarRef.current = false;
-        setQuickStream(null);
-        setQuickRunError(null);
-        setPendingSensitiveRunPrompt(null);
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       }
@@ -539,9 +547,21 @@ export function SpotlightView({
     if (isTauriRuntime()) {
       void import("@tauri-apps/api/event")
         .then(async ({ listen }) => {
-          const un = await listen("spotlight-shown", () => onSpotlightReShown(true));
-          if (disposed) un();
-          else unlistenShown = un;
+          const unShow = await listen("spotlight-shown", () => onSpotlightReShown(true));
+          if (disposed) {
+            unShow();
+            return;
+          }
+          unlistenShown = unShow;
+
+          const unHide = await listen("spotlight-hidden", () => {
+            if (!disposed) resetTransientSessionState();
+          });
+          if (disposed) {
+            unHide();
+          } else {
+            unlistenHidden = unHide;
+          }
         })
         .catch(() => {});
     }
@@ -550,9 +570,10 @@ export function SpotlightView({
       disposed = true;
       window.removeEventListener("focus", onWindowFocus);
       unlistenShown?.();
+      unlistenHidden?.();
       cancelActiveStream();
     };
-  }, [syncClipboard, refreshModels, loadGitRepo, cancelActiveStream]);
+  }, [syncClipboard, refreshModels, loadGitRepo, cancelActiveStream, resetTransientSessionState]);
 
   useEffect(() => {
     itemRefs.current[selectedIndex]?.scrollIntoView({ block: "nearest" });
@@ -882,13 +903,19 @@ export function SpotlightView({
   }, [pasteRendered, redacting, resolveLatestRender, showToast]);
 
   const executeStreamingQuickRun = useCallback(
-    async (promptToSend: string) => {
-      const reqId = ++quickRunReqIdRef.current;
+    async (promptToSend: string, targetAssetId: string, preAcquiredReqId?: number) => {
+      // Always cancel any prior stream before launching a new runId (#54 P1-2a)
+      cancelActiveStream();
+      const reqId = preAcquiredReqId ?? ++quickRunReqIdRef.current;
       const runId = createRunId("quick");
       activeRunIdRef.current = runId;
       quickRunningRef.current = true;
       setQuickRunError(null);
       setPendingSensitiveRunPrompt(null);
+
+      const isStale = () =>
+        reqId !== quickRunReqIdRef.current ||
+        activeSummaryRef.current?.doc.frontmatter.id !== targetAssetId;
 
       const selectedModel = models.find((m) => m.profile.id === quickModelIdRef.current)?.profile;
       setQuickStream({
@@ -905,7 +932,7 @@ export function SpotlightView({
       });
 
       const onEvent = (ev: LlmStreamEvent) => {
-        if (reqId !== quickRunReqIdRef.current) return;
+        if (isStale()) return;
         if (ev.event === "started") {
           setQuickStream((prev) =>
             prev
@@ -970,7 +997,11 @@ export function SpotlightView({
           },
           onEvent,
         );
-        if (reqId !== quickRunReqIdRef.current) return;
+        if (isStale()) return;
+        if (finalRes.cancelled && !finalRes.text.trim()) {
+          setQuickStream(null);
+          return;
+        }
         setQuickStream({
           runId,
           modelId: finalRes.model_id,
@@ -984,7 +1015,7 @@ export function SpotlightView({
           cancelled: Boolean(finalRes.cancelled),
         });
       } catch (err) {
-        if (reqId !== quickRunReqIdRef.current) return;
+        if (isStale()) return;
         setQuickStream((prev) => (prev && prev.text ? { ...prev, streaming: false } : null));
         setQuickRunError(String(err));
       } finally {
@@ -996,7 +1027,38 @@ export function SpotlightView({
         }
       }
     },
-    [models],
+    [cancelActiveStream, models],
+  );
+
+  const confirmSensitiveQuickRun = useCallback(
+    async (redactFirst: boolean) => {
+      if (quickRunningRef.current || !pendingSensitiveRunPrompt) return;
+      const summary = activeSummaryRef.current;
+      if (!summary) return;
+      const targetId = summary.doc.frontmatter.id;
+      const reqId = ++quickRunReqIdRef.current;
+      quickRunningRef.current = true;
+      const rawPrompt = pendingSensitiveRunPrompt;
+      setPendingSensitiveRunPrompt(null);
+      try {
+        const promptToSend = redactFirst
+          ? await inkantApi.redactSensitive(rawPrompt)
+          : rawPrompt;
+        if (
+          reqId !== quickRunReqIdRef.current ||
+          activeSummaryRef.current?.doc.frontmatter.id !== targetId
+        ) {
+          return;
+        }
+        await executeStreamingQuickRun(promptToSend, targetId, reqId);
+      } catch (err) {
+        if (reqId === quickRunReqIdRef.current) {
+          quickRunningRef.current = false;
+          setQuickRunError(String(err));
+        }
+      }
+    },
+    [executeStreamingQuickRun, pendingSensitiveRunPrompt],
   );
 
   const triggerQuickRun = useCallback(
@@ -1008,17 +1070,35 @@ export function SpotlightView({
       const summary = activeSummaryRef.current;
       if (!summary) return;
 
+      // Acquire lock & capture targetId/reqId BEFORE first await (#54 P1-2a/b)
+      const targetId = summary.doc.frontmatter.id;
+      const reqId = ++quickRunReqIdRef.current;
+      quickRunningRef.current = true;
+      setQuickRunError(null);
+
       try {
         const resolved = await resolveLatestRender();
-        if (!resolved) return;
+        if (
+          reqId !== quickRunReqIdRef.current ||
+          activeSummaryRef.current?.doc.frontmatter.id !== targetId ||
+          !resolved ||
+          resolved.summary.doc.frontmatter.id !== targetId
+        ) {
+          if (reqId === quickRunReqIdRef.current) quickRunningRef.current = false;
+          return;
+        }
         // Privacy shield guard before sending secrets to cloud LLM (#41 Med#8)
         if (!bypassSensitiveCheck && resolved.rendered.sensitive_findings.length > 0) {
+          quickRunningRef.current = false;
           setPendingSensitiveRunPrompt(resolved.rendered.rendered);
           return;
         }
-        await executeStreamingQuickRun(resolved.rendered.rendered);
+        await executeStreamingQuickRun(resolved.rendered.rendered, targetId, reqId);
       } catch (err) {
-        setQuickRunError(String(err));
+        if (reqId === quickRunReqIdRef.current) {
+          quickRunningRef.current = false;
+          setQuickRunError(String(err));
+        }
       }
     },
     [cancelActiveStream, executeStreamingQuickRun, resolveLatestRender],
@@ -1901,17 +1981,16 @@ export function SpotlightView({
                       <button
                         type="button"
                         data-testid="confirm-redacted-quickrun-btn"
-                        onClick={async () => {
-                          const redacted = await inkantApi.redactSensitive(pendingSensitiveRunPrompt);
-                          await executeStreamingQuickRun(redacted);
-                        }}
+                        disabled={isStreaming}
+                        onClick={() => void confirmSensitiveQuickRun(true)}
                         className="ink-btn-primary px-2 py-0.5 text-[11px]"
                       >
                         脱敏后直出
                       </button>
                       <button
                         type="button"
-                        onClick={() => void executeStreamingQuickRun(pendingSensitiveRunPrompt)}
+                        disabled={isStreaming}
+                        onClick={() => void confirmSensitiveQuickRun(false)}
                         className="ink-btn px-2 py-0.5 text-[11px]"
                       >
                         仍原文发送
@@ -2191,12 +2270,20 @@ export function SpotlightView({
         commands={paletteCommands}
         assets={assets}
         onSelectAsset={(assetId) => {
-          setQuery("");
-          setChipFilter("all");
-          setActiveTagFilter(null);
-          const idx = hits.findIndex((h) => h.id === assetId);
-          if (idx >= 0) setSelectedIndex(idx);
-          else onSwitchToStudio(assetId);
+          pendingSelectAssetIdRef.current = assetId;
+          const hadFilter =
+            query.trim().length > 0 || chipFilter !== "all" || activeTagFilter !== null;
+          if (hadFilter) {
+            setQuery("");
+            setChipFilter("all");
+            setActiveTagFilter(null);
+          } else {
+            const idx = hits.findIndex((h) => h.id === assetId);
+            if (idx >= 0) {
+              pendingSelectAssetIdRef.current = null;
+              setSelectedIndex(idx);
+            }
+          }
         }}
       />
 

@@ -693,14 +693,17 @@ export const browserMockApi = {
       browserAssets.unshift({ doc, resolved_variables: resolved });
     }
 
-    if (list[0]?.body !== payload.body || payload.snapshot_label) {
+    if (list[0]?.body !== payload.body || payload.snapshot_label || payload.star_snapshot) {
       list.unshift({
         id: nextSnapshotId++,
         asset_id: payload.id,
         content_hash: doc.content_hash,
         body: payload.body,
         label: payload.snapshot_label ?? `保存于 ${new Date().toLocaleTimeString("zh-CN")}`,
-        starred: Boolean(payload.snapshot_label && payload.snapshot_label.includes("里程碑")),
+        starred: Boolean(
+          payload.star_snapshot ||
+            (payload.snapshot_label && payload.snapshot_label.includes("里程碑")),
+        ),
         created_at: Math.floor(Date.now() / 1000),
       });
       browserSnapshots[payload.id] = list;

@@ -377,6 +377,7 @@ mod unix_clipboard {
                 .unwrap_or(false)
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn command_exists(bin: &str) -> bool {
         let Some(paths) = std::env::var_os("PATH") else {
             return false;

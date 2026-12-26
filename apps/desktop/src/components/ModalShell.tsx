@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 
 interface ModalShellProps {
@@ -10,9 +10,12 @@ interface ModalShellProps {
   children: ReactNode;
 }
 
+const POST_COMPOSITION_GUARD_MS = 60;
+
 /**
  * Shared accessible modal wrapper providing role="dialog", aria-modal="true",
- * IME-safe Escape-key dismissal, backdrop click dismissal, and geek hairline panel craft.
+ * IME-safe Escape-key dismissal (with 60ms post-compositionend guard for WKWebView/WebView2),
+ * backdrop click dismissal, and geek hairline panel craft.
  */
 export function ModalShell({
   open,
@@ -22,17 +25,49 @@ export function ModalShell({
   panelClassName,
   children,
 }: ModalShellProps) {
+  const composingRef = useRef(false);
+  const lastCompositionEndRef = useRef(0);
+
   useEffect(() => {
     if (!open) return;
+    composingRef.current = false;
+
+    const onCompStart = () => {
+      composingRef.current = true;
+    };
+    const onCompEnd = () => {
+      composingRef.current = false;
+      lastCompositionEndRef.current = performance.now();
+    };
+    const onBlur = () => {
+      composingRef.current = false;
+    };
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229) {
+      const recentlyEnded =
+        performance.now() - lastCompositionEndRef.current < POST_COMPOSITION_GUARD_MS;
+      if (
+        e.key === "Escape" &&
+        !composingRef.current &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
+        !recentlyEnded
+      ) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
       }
     };
+
+    window.addEventListener("compositionstart", onCompStart, true);
+    window.addEventListener("compositionend", onCompEnd, true);
+    window.addEventListener("blur", onBlur, true);
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("compositionstart", onCompStart, true);
+      window.removeEventListener("compositionend", onCompEnd, true);
+      window.removeEventListener("blur", onBlur, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
   }, [open, onClose]);
 
   if (!open) return null;

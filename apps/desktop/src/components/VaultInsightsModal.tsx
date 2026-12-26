@@ -134,10 +134,11 @@ export function VaultInsightsModal({
     }
   };
 
-  const maxDailyUses = Math.max(
-    1,
+  const peakDailyUses = Math.max(
+    0,
     ...(stats?.daily_series_14d ?? []).map((pt) => pt.uses),
   );
+  const chartScaleMax = Math.max(1, peakDailyUses);
 
   return (
     <ModalShell
@@ -282,12 +283,12 @@ export function VaultInsightsModal({
                   <div className="mb-3 flex items-center justify-between text-xs">
                     <span className="font-semibold">最近 14 天调用活跃度</span>
                     <span className="ink-num font-mono text-[10.5px]" style={{ color: "var(--ink-fg-muted)" }}>
-                      峰值 {maxDailyUses} 次/日
+                      峰值 {peakDailyUses} 次/日
                     </span>
                   </div>
                   <div className="flex h-24 items-end gap-1.5">
                     {stats.daily_series_14d.map((pt) => {
-                      const heightPct = pt.uses === 0 ? 4 : Math.max(12, Math.round((pt.uses / maxDailyUses) * 100));
+                      const heightPct = pt.uses === 0 ? 4 : Math.max(12, Math.round((pt.uses / chartScaleMax) * 100));
                       return (
                         <div
                           key={pt.day}
@@ -467,7 +468,10 @@ export function VaultInsightsModal({
                     type="file"
                     accept=".json,application/json"
                     className="hidden"
-                    onChange={(e) => handleFilePicked(e.target.files?.[0] ?? null)}
+                    onChange={(e) => {
+                      handleFilePicked(e.target.files?.[0] ?? null);
+                      e.currentTarget.value = "";
+                    }}
                   />
                 </label>
               </div>

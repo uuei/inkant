@@ -90,9 +90,14 @@ pub(crate) fn utc_day_string_from_unix_secs(ts_secs: i64) -> String {
 }
 
 /// Returns `true` if `name` (case-insensitive) is a Windows reserved DOS device name
-/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), including trailing
+/// space/dot bypasses like `"CON .png"` or `"NUL  .json"` (#55 P1-2).
 pub fn is_windows_reserved_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or(name);
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
     let upper = base.to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -996,6 +1001,34 @@ pub fn record_snapshot(
     Ok(Some(row_id))
 }
 
+/// Force-records a named milestone snapshot for `asset_id` with `starred = 1`, even when
+/// `body` has the exact same content hash as the most recent snapshot (#54 P2-3).
+pub fn record_milestone_snapshot(
+    conn: &Connection,
+    asset_id: &str,
+    body: &str,
+    label: &str,
+) -> Result<i64, CoreError> {
+    let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
+    let trimmed_label = label.trim();
+    let effective_label = if trimmed_label.is_empty() {
+        "里程碑"
+    } else {
+        trimmed_label
+    };
+    let now = unix_timestamp_secs();
+
+    let tx = ImmediateTxGuard::begin(conn)?;
+    conn.execute(
+        "INSERT INTO snapshots (asset_id, content_hash, body, label, starred, created_at)
+         VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+        params![asset_id, hash, body, effective_label, now],
+    )?;
+    let row_id = conn.last_insert_rowid();
+    tx.commit()?;
+    Ok(row_id)
+}
+
 /// Lists snapshots for `asset_id`, always retaining ALL starred snapshots plus the 50 most recent
 /// snapshots (deduplicated), ordered with starred milestones first then newest first (#41 Med#4).
 pub fn list_snapshots(conn: &Connection, asset_id: &str) -> Result<Vec<SnapshotRecord>, CoreError> {
@@ -1454,5 +1487,61 @@ mod tests {
                 "expected error code `{expected}` in {codes:?}"
             );
         }
+    }
+
+    #[test]
+    fn windows_reserved_name_blocks_trailing_spaces_and_dots() {
+        for bad in [
+            "CON .png",
+            "NUL  .json",
+            "aux   .md",
+            "com1 .txt",
+            "LPT9..md",
+            "prn ",
+            "CON.",
+        ] {
+            assert!(
+                is_windows_reserved_name(bad),
+                "expected `{bad}` to be detected as Windows reserved name"
+            );
+        }
+        for ok in ["console.md", "nullify.png", "com10.md", "my-con.md"] {
+            assert!(
+                !is_windows_reserved_name(ok),
+                "expected `{ok}` to be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn record_milestone_snapshot_forces_starred_labeled_entry_even_on_same_hash() {
+        let dir = tempdir().expect("tempdir");
+        let conn = open_shadow_cache(&dir.path().join("cache.db")).expect("open cache");
+
+        let body = "稳定版提示词正文 {{ code }}";
+        let first = record_snapshot(&conn, "cr", body, None)
+            .expect("first snapshot")
+            .expect("inserted");
+        // Regular record_snapshot deduplicates identical hash
+        assert!(
+            record_snapshot(&conn, "cr", body, Some("ignored"))
+                .unwrap()
+                .is_none()
+        );
+
+        // Milestone snapshot MUST force-create a new starred row even with identical body!
+        let m1 = record_milestone_snapshot(&conn, "cr", body, "v1.0 里程碑")
+            .expect("milestone snapshot");
+        assert!(m1 > first);
+
+        // Even after 115 more saves, the milestone stays starred & visible at the top!
+        for i in 1..=115 {
+            record_snapshot(&conn, "cr", &format!("body iteration {i}"), None).unwrap();
+        }
+        let snaps = list_snapshots(&conn, "cr").unwrap();
+        assert_eq!(snaps[0].id, m1);
+        assert!(snaps[0].starred);
+        assert_eq!(snaps[0].label.as_deref(), Some("v1.0 里程碑"));
+        assert_eq!(snaps[0].body, body);
     }
 }

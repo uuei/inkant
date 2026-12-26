@@ -603,11 +603,42 @@ where
                     }
                 };
                 let data = ev.data.trim();
-                if data.is_empty() || data == "[DONE]" {
+                let is_error_event = ev.event.eq_ignore_ascii_case("error");
+                if data == "[DONE]" && !is_error_event {
+                    break;
+                }
+                if data.is_empty() {
+                    if is_error_event {
+                        flush_pending(&mut pending_delta, &full_text, ttft_ms, &mut last_flush, &mut on_event);
+                        let err = LlmError::UpstreamStreamError("upstream SSE error event".to_string());
+                        on_event(LlmStreamEvent::Error {
+                            run_id,
+                            model_id,
+                            message: err.to_string(),
+                        });
+                        return Err(err);
+                    }
                     continue;
                 }
                 let piece_opt = match extract_sse_delta(req.model.provider, data) {
-                    Ok(p) => p,
+                    Ok(p) => {
+                        if is_error_event {
+                            flush_pending(&mut pending_delta, &full_text, ttft_ms, &mut last_flush, &mut on_event);
+                            let msg = if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                                format_sse_error_value(&val)
+                            } else {
+                                data.to_string()
+                            };
+                            let err = LlmError::UpstreamStreamError(msg);
+                            on_event(LlmStreamEvent::Error {
+                                run_id,
+                                model_id,
+                                message: err.to_string(),
+                            });
+                            return Err(err);
+                        }
+                        p
+                    }
                     Err(err) => {
                         flush_pending(&mut pending_delta, &full_text, ttft_ms, &mut last_flush, &mut on_event);
                         on_event(LlmStreamEvent::Error {
@@ -1596,6 +1627,108 @@ mod tests {
         assert!(!completed.cancelled);
         assert_eq!(completed.text, "Hello World");
         assert!(*arena_events.lock().unwrap() >= 3);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_terminates_immediately_on_done_and_surfaces_non_json_error_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = socket.read(&mut req_buf).await;
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let _ = socket.write_all(headers.as_bytes()).await;
+                    let write_chunk = |data: &str| format!("{:x}\r\n{data}\r\n", data.len());
+
+                    if req_str.contains("KEEPALIVE_DONE") {
+                        // Send delta + [DONE] and hold socket open for 10s without closing TCP!
+                        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Fast Done\"}}]}\n\ndata: [DONE]\n\n";
+                        let _ = socket.write_all(write_chunk(payload).as_bytes()).await;
+                        let _ = socket.flush().await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    } else {
+                        // Send 1 delta followed by non-JSON `event: error` frame
+                        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial\"}}]}\n\nevent: error\ndata: upstream gateway timeout\n\n";
+                        let _ = socket.write_all(write_chunk(payload).as_bytes()).await;
+                        let _ = socket.write_all(b"0\r\n\r\n").await;
+                        let _ = socket.flush().await;
+                    }
+                });
+            }
+        });
+
+        let make_req = |prompt: &str| CompletionRequest {
+            model: ModelProfile {
+                id: "mock-sse".into(),
+                display_name: "Mock SSE".into(),
+                provider: ProviderKind::Ollama,
+                base_url: format!("http://{addr}/v1"),
+                input_usd_per_million: 0.0,
+                output_usd_per_million: 0.0,
+            },
+            api_key: None,
+            system_prompt: None,
+            user_prompt: prompt.into(),
+            temperature: None,
+        };
+
+        // 1. `[DONE]` MUST break immediately without waiting for server TCP EOF / 30s read timeout
+        let (_tx1, rx1) = watch::channel(false);
+        let t0 = Instant::now();
+        let res = stream_completion_cancellable(
+            "run-done".into(),
+            &make_req("KEEPALIVE_DONE"),
+            rx1,
+            |_| {},
+        )
+        .await
+        .expect("must succeed immediately on [DONE]");
+        assert_eq!(res.text, "Fast Done");
+        assert!(!res.cancelled);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "[DONE] did not terminate stream promptly: {:?}",
+            t0.elapsed()
+        );
+
+        // 2. Non-JSON `event: error` MUST flush partial delta, emit Error event, and return Err
+        let (_tx2, rx2) = watch::channel(false);
+        let seen_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_cb = Arc::clone(&seen_events);
+        let err = stream_completion_cancellable(
+            "run-err".into(),
+            &make_req("NON_JSON_ERROR"),
+            rx2,
+            move |ev| {
+                let tag = match ev {
+                    LlmStreamEvent::Started { .. } => "started".to_string(),
+                    LlmStreamEvent::Delta { delta, .. } => format!("delta:{delta}"),
+                    LlmStreamEvent::Finished { .. } => "finished".to_string(),
+                    LlmStreamEvent::Error { message, .. } => format!("error:{message}"),
+                };
+                seen_cb.lock().unwrap().push(tag);
+            },
+        )
+        .await
+        .expect_err("non-JSON event: error must fail");
+        assert!(
+            matches!(err, LlmError::UpstreamStreamError(ref msg) if msg.contains("upstream gateway timeout")),
+            "unexpected error: {err:?}"
+        );
+        let evs = seen_events.lock().unwrap();
+        assert!(evs.iter().any(|e| e == "delta:Partial"));
+        assert!(
+            evs.iter()
+                .any(|e| e.starts_with("error:") && e.contains("upstream gateway timeout"))
+        );
 
         server.abort();
     }

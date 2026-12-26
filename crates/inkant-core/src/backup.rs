@@ -122,40 +122,56 @@ fn normalize_rel_path_slashes(vault_root: &Path, full_path: &Path) -> String {
 }
 
 /// Strictly validates a backup asset relative path:
-/// - Non-empty, no NUL bytes, no `:`, no leading `/` or `\`
+/// - Non-empty, no ASCII control chars (`< 0x20` / `0x7f`), no Windows illegal chars (`* ? " < > | :`),
+///   no leading `/` or `\`
 /// - Every path segment is non-empty, not `.` or `..`, not hidden (leading `.`),
-///   and not a Windows reserved device name (`CON`, `NUL`, `COM1`, etc.)
+///   does not end with trailing space/dot, and is not a Windows reserved device name
+///   (`CON`, `NUL`, `COM1`, including `"CON .md"`) (#55 P1-2)
 /// - Depth `<= MAX_VAULT_DEPTH` and final file ends with `.md` (case-insensitive).
 fn validate_backup_rel_path(raw_rel: &str) -> Result<PathBuf, CoreError> {
-    let trimmed = raw_rel.trim();
-    if trimmed.is_empty() {
+    if raw_rel.is_empty() || raw_rel.trim().is_empty() {
         return Err(invalid_backup("backup asset has empty rel_path"));
     }
-    if trimmed.contains('\0') {
-        return Err(invalid_backup("backup rel_path contains NUL byte"));
+    if raw_rel.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(invalid_backup(
+            "backup rel_path contains forbidden ASCII control character",
+        ));
     }
-    if trimmed.starts_with('/')
-        || trimmed.starts_with('\\')
-        || trimmed.starts_with(r"\\")
-        || trimmed.contains(':')
+    if raw_rel.starts_with('/')
+        || raw_rel.starts_with('\\')
+        || raw_rel.starts_with(r"\\")
+        || raw_rel.contains(':')
     {
-        return Err(CoreError::PathTraversal(PathBuf::from(trimmed)));
+        return Err(CoreError::PathTraversal(PathBuf::from(raw_rel)));
+    }
+    if raw_rel
+        .chars()
+        .any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(invalid_backup(format!(
+            "backup rel_path `{raw_rel}` contains forbidden Windows filename character"
+        )));
     }
 
     let mut clean = PathBuf::new();
     let mut segments: Vec<&str> = Vec::new();
-    for seg in trimmed.split(['/', '\\']) {
+    for seg in raw_rel.split(['/', '\\']) {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(CoreError::PathTraversal(PathBuf::from(trimmed)));
+            return Err(CoreError::PathTraversal(PathBuf::from(raw_rel)));
         }
         if seg.starts_with('.') {
             return Err(invalid_backup(format!(
-                "backup rel_path `{trimmed}` enters a hidden file or directory"
+                "backup rel_path `{raw_rel}` enters a hidden file or directory"
+            )));
+        }
+        if seg.ends_with([' ', '.']) {
+            return Err(invalid_backup(format!(
+                "backup rel_path `{raw_rel}` has segment `{seg}` ending with trailing space or dot"
             )));
         }
         if is_windows_reserved_name(seg) {
             return Err(invalid_backup(format!(
-                "backup rel_path `{trimmed}` uses Windows reserved name `{seg}`"
+                "backup rel_path `{raw_rel}` uses Windows reserved name `{seg}`"
             )));
         }
         segments.push(seg);
@@ -164,20 +180,20 @@ fn validate_backup_rel_path(raw_rel: &str) -> Result<PathBuf, CoreError> {
 
     if segments.is_empty() || segments.len() > MAX_VAULT_DEPTH + 1 {
         return Err(invalid_backup(format!(
-            "backup rel_path `{trimmed}` exceeds allowed vault depth"
+            "backup rel_path `{raw_rel}` exceeds allowed vault depth"
         )));
     }
 
     let last = segments.last().copied().unwrap_or("");
     if !last.to_ascii_lowercase().ends_with(".md") || last.len() <= 3 {
         return Err(invalid_backup(format!(
-            "backup rel_path `{trimmed}` must end with a `.md` filename"
+            "backup rel_path `{raw_rel}` must end with a `.md` filename"
         )));
     }
 
-    for comp in Path::new(trimmed).components() {
+    for comp in Path::new(raw_rel).components() {
         if !matches!(comp, Component::Normal(_)) {
-            return Err(CoreError::PathTraversal(PathBuf::from(trimmed)));
+            return Err(CoreError::PathTraversal(PathBuf::from(raw_rel)));
         }
     }
 
@@ -340,14 +356,18 @@ struct PlannedWrite {
     dest_path: PathBuf,
     markdown: String,
     snapshot_before_overwrite: Option<(String, String)>,
+    /// Populated when `ConflictPolicy::Overwrite` matched an existing asset whose ID differed only in ASCII casing.
+    migrated_from_id: Option<String>,
 }
 
 /// Validates and restores a single-file JSON backup into `vault_root`.
 ///
 /// Every asset in the JSON payload is fully validated (size <= 32 MiB, count <= 2,000,
-/// strict ID & relative-path security, valid Markdown/YAML frontmatter) BEFORE a single
-/// file is written to disk. Under [`ConflictPolicy::Overwrite`], existing asset bodies are
-/// snapshotted into Time-Machine before replacement whenever `conn_opt` is provided.
+/// strict ID & relative-path security, valid Markdown/YAML frontmatter, zero cross-asset
+/// destination path collisions) BEFORE a single file is written to disk. Under
+/// [`ConflictPolicy::Overwrite`], existing asset bodies are snapshotted into Time-Machine
+/// before replacement whenever `conn_opt` is provided, and case-insensitive ID rewrites
+/// migrate existing snapshots and usage stats cleanly without data loss.
 pub fn restore_vault_backup(
     json_str: &str,
     vault_root: &Path,
@@ -437,6 +457,9 @@ pub fn restore_vault_backup(
         ..Default::default()
     };
     let mut plan: Vec<PlannedWrite> = Vec::with_capacity(validated.len());
+    // Tracks resolved final destination paths (case-insensitive) across the whole batch
+    // so two different backup assets can NEVER silently overwrite each other (#55 P1-1).
+    let mut planned_dests_ci: HashSet<String> = HashSet::with_capacity(validated.len());
 
     for (entry, mut doc, clean_rel) in validated {
         let id_ci = entry.id.to_ascii_lowercase();
@@ -451,6 +474,14 @@ pub fn restore_vault_backup(
 
         if !has_conflict {
             ensure_no_symlink_on_dest(vault_root, &clean_rel)?;
+            let dest_key =
+                normalize_rel_path_slashes(vault_root, &default_dest).to_ascii_lowercase();
+            if !planned_dests_ci.insert(dest_key) {
+                return Err(invalid_backup(format!(
+                    "backup restore destination collision on `{}`",
+                    default_dest.display()
+                )));
+            }
             used_ids_ci.insert(id_ci);
             used_paths_ci.insert(rel_ci);
             doc.path = default_dest.clone();
@@ -462,6 +493,7 @@ pub fn restore_vault_backup(
                 dest_path: default_dest,
                 markdown: entry.markdown,
                 snapshot_before_overwrite: None,
+                migrated_from_id: None,
             });
             continue;
         }
@@ -477,6 +509,13 @@ pub fn restore_vault_backup(
                 ensure_no_symlink_on_dest(vault_root, &new_rel)?;
                 doc.frontmatter.id = new_id;
                 let dest = vault_root.join(&new_rel);
+                let dest_key = normalize_rel_path_slashes(vault_root, &dest).to_ascii_lowercase();
+                if !planned_dests_ci.insert(dest_key) {
+                    return Err(invalid_backup(format!(
+                        "backup restore destination collision on `{}`",
+                        dest.display()
+                    )));
+                }
                 doc.path = dest.clone();
                 let serialized = doc.to_markdown()?;
                 report.renamed += 1;
@@ -487,19 +526,27 @@ pub fn restore_vault_backup(
                     dest_path: dest,
                     markdown: serialized,
                     snapshot_before_overwrite: None,
+                    migrated_from_id: None,
                 });
             }
             ConflictPolicy::Overwrite => {
-                let (dest, snapshot_info) = if let Some(existing) = existing_match {
+                let (dest, snapshot_info, migrated_from_id) = if let Some(existing) = existing_match
+                {
                     let target = if existing.path.starts_with(vault_root) {
                         existing.path.clone()
                     } else {
                         ensure_no_symlink_on_dest(vault_root, &clean_rel)?;
                         default_dest.clone()
                     };
+                    let migrated = if existing.frontmatter.id != doc.frontmatter.id {
+                        Some(existing.frontmatter.id.clone())
+                    } else {
+                        None
+                    };
                     (
                         target,
                         Some((existing.frontmatter.id.clone(), existing.body.clone())),
+                        migrated,
                     )
                 } else {
                     ensure_no_symlink_on_dest(vault_root, &clean_rel)?;
@@ -507,7 +554,7 @@ pub fn restore_vault_backup(
                         .ok()
                         .and_then(|raw| PromptDoc::parse_markdown(&default_dest, &raw).ok())
                         .map(|d| (d.frontmatter.id, d.body));
-                    (default_dest.clone(), existing_body)
+                    (default_dest.clone(), existing_body, None)
                 };
 
                 if let Ok(meta) = fs::symlink_metadata(&dest)
@@ -515,6 +562,14 @@ pub fn restore_vault_backup(
                 {
                     return Err(CoreError::PathTraversal(dest));
                 }
+
+                let dest_key = normalize_rel_path_slashes(vault_root, &dest).to_ascii_lowercase();
+                if !planned_dests_ci.insert(dest_key.clone()) {
+                    return Err(invalid_backup(format!(
+                        "backup restore destination collision: multiple assets resolve to `{dest_key}`"
+                    )));
+                }
+                used_paths_ci.insert(dest_key);
 
                 doc.path = dest.clone();
                 report.overwritten += 1;
@@ -525,6 +580,7 @@ pub fn restore_vault_backup(
                     dest_path: dest,
                     markdown: entry.markdown,
                     snapshot_before_overwrite: snapshot_info,
+                    migrated_from_id,
                 });
             }
         }
@@ -547,20 +603,53 @@ pub fn restore_vault_backup(
             .push(item.final_doc.frontmatter.id.clone());
     }
 
-    // Phase 4: Restore optional usage stats into SQLite cache while keeping FTS5 sync accurate.
-    if let (Some(conn), Some(usage_stats)) = (conn_opt, &backup.usage_stats) {
-        let to_apply: Vec<(&PromptDoc, &BackupUsageEntry)> = plan
-            .iter()
-            .filter_map(|item| {
-                usage_stats
-                    .get(&item.original_id)
-                    .map(|u| (&item.final_doc, u))
-            })
-            .collect();
+    // Phase 4: Migrate case-insensitive Overwrite snapshots/stats AND apply optional backup usage_stats
+    // inside a single atomic `BEGIN IMMEDIATE` transaction (#55 P1-1).
+    if let Some(conn) = conn_opt {
+        let has_migrations = plan.iter().any(|item| item.migrated_from_id.is_some());
+        let has_usage = backup.usage_stats.as_ref().is_some_and(|m| !m.is_empty());
 
-        if !to_apply.is_empty() {
+        if has_migrations || has_usage {
             let tx = ImmediateTxGuard::begin(conn)?;
-            for (doc, u) in to_apply {
+            for item in &plan {
+                let doc = &item.final_doc;
+                let backup_u = backup
+                    .usage_stats
+                    .as_ref()
+                    .and_then(|m| m.get(&item.original_id));
+
+                let mut merged_uc = backup_u.map(|u| u.use_count).unwrap_or(0);
+                let mut merged_lu = backup_u.map(|u| u.last_used_at).unwrap_or(0);
+                let mut merged_cs = backup_u.map(|u| u.chars_saved).unwrap_or(0);
+
+                if let Some(ref old_id) = item.migrated_from_id {
+                    // Preserve all Time-Machine snapshots (including the pre-overwrite baseline)
+                    // under the new asset ID casing so none are orphaned.
+                    conn.execute(
+                        "UPDATE snapshots SET asset_id = ?2 WHERE asset_id = ?1",
+                        params![old_id, doc.frontmatter.id],
+                    )?;
+                    if let Ok((old_uc, old_lu, old_cs)) = conn.query_row(
+                        "SELECT use_count, last_used_at, chars_saved FROM assets WHERE id = ?1",
+                        params![old_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?.max(0) as u64,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?.max(0) as u64,
+                            ))
+                        },
+                    ) {
+                        merged_uc = merged_uc.max(old_uc);
+                        merged_lu = merged_lu.max(old_lu);
+                        merged_cs = merged_cs.max(old_cs);
+                    }
+                    conn.execute("DELETE FROM assets WHERE id = ?1", params![old_id])?;
+                    conn.execute("DELETE FROM assets_fts WHERE id = ?1", params![old_id])?;
+                } else if backup_u.is_none() {
+                    continue;
+                }
+
                 let updated = conn.execute(
                     "UPDATE assets
                      SET use_count = MAX(use_count, ?2),
@@ -570,9 +659,9 @@ pub fn restore_vault_backup(
                      WHERE id = ?1",
                     params![
                         doc.frontmatter.id,
-                        u.use_count.min(i64::MAX as u64) as i64,
-                        u.last_used_at,
-                        u.chars_saved.min(i64::MAX as u64) as i64,
+                        merged_uc.min(i64::MAX as u64) as i64,
+                        merged_lu,
+                        merged_cs.min(i64::MAX as u64) as i64,
                         if doc.frontmatter.pinned { 1 } else { 0 },
                     ],
                 )?;
@@ -590,10 +679,10 @@ pub fn restore_vault_backup(
                             doc.frontmatter.kind.as_str(),
                             tags_joined,
                             doc.path.to_string_lossy().as_ref(),
-                            u.use_count.min(i64::MAX as u64) as i64,
-                            u.last_used_at,
+                            merged_uc.min(i64::MAX as u64) as i64,
+                            merged_lu,
                             if doc.frontmatter.pinned { 1 } else { 0 },
-                            u.chars_saved.min(i64::MAX as u64) as i64,
+                            merged_cs.min(i64::MAX as u64) as i64,
                         ],
                     )?;
                 }
@@ -709,6 +798,19 @@ mod tests {
             (".inkant/evil.md", "evil"),
             (".git/hooks.md", "hooks"),
             ("sub/CON.md", "valid-id"),
+            ("sub/CON .md", "valid-id"),
+            ("NUL  .md", "valid-id"),
+            ("dir /a.md", "valid-id"),
+            ("dir./a.md", "valid-id"),
+            ("a.md ", "valid-id"),
+            ("a*b.md", "valid-id"),
+            ("a?b.md", "valid-id"),
+            ("a\"b.md", "valid-id"),
+            ("a<b.md", "valid-id"),
+            ("a>b.md", "valid-id"),
+            ("a|b.md", "valid-id"),
+            ("a\x07b.md", "valid-id"),
+            ("a\nb.md", "valid-id"),
             ("C:\\Windows\\evil.md", "win"),
             ("not-markdown.txt", "txt"),
         ];
@@ -765,5 +867,136 @@ mod tests {
         // Reject oversized JSON (> 32 MiB)
         let huge = " ".repeat(MAX_BACKUP_JSON_BYTES + 1);
         assert!(restore_vault_backup(&huge, dst.path(), None, ConflictPolicy::Skip).is_err());
+    }
+
+    #[test]
+    fn overwrite_rejects_cross_asset_dest_collision_atomically_and_migrates_case_changed_ids() {
+        // Part A: Cross-asset destination path collision (#55 P1-1a)
+        let dst = tempdir().expect("dst");
+        let existing_sub = dst.path().join("sub/alpha.md");
+        write_atomic(
+            &existing_sub,
+            "---\nid: alpha\ntitle: Original Alpha\n---\nORIGINAL_ALPHA_BODY\n",
+        )
+        .unwrap();
+
+        let colliding_backup = serde_json::json!({
+            "schema_version": 1,
+            "exported_at": 1_700_000_000u64,
+            "inkant_version": "0.1.0",
+            "assets": [
+                {
+                    "id": "fresh-card",
+                    "rel_path": "fresh-card.md",
+                    "markdown": "---\nid: fresh-card\ntitle: Fresh\n---\nfresh\n",
+                    "content_hash": "h0"
+                },
+                {
+                    "id": "alpha",
+                    "rel_path": "alpha.md",
+                    "markdown": "---\nid: alpha\ntitle: Restored Alpha\n---\nRESTORED_ALPHA\n",
+                    "content_hash": "h1"
+                },
+                {
+                    "id": "gamma",
+                    "rel_path": "sub/alpha.md",
+                    "markdown": "---\nid: gamma\ntitle: Colliding Gamma\n---\nGAMMA_BODY\n",
+                    "content_hash": "h2"
+                }
+            ]
+        });
+        let err = restore_vault_backup(
+            &serde_json::to_string(&colliding_backup).unwrap(),
+            dst.path(),
+            None,
+            ConflictPolicy::Overwrite,
+        );
+        assert!(
+            err.is_err(),
+            "cross-asset destination collision must fail before any disk write"
+        );
+        // Atomicity check: neither `fresh-card.md` was written nor `sub/alpha.md` was mutated!
+        assert!(!dst.path().join("fresh-card.md").exists());
+        assert!(
+            fs::read_to_string(&existing_sub)
+                .unwrap()
+                .contains("ORIGINAL_ALPHA_BODY")
+        );
+
+        // Part B: Case-insensitive ID Overwrite migrates snapshots & preserves local usage stats (#55 P1-1b)
+        let case_dir = tempdir().expect("case_dir");
+        let cr_path = case_dir.path().join("code-review.md");
+        write_atomic(
+            &cr_path,
+            "---\nid: code-review\ntitle: Local CR\n---\nLOCAL_BODY_V2\n",
+        )
+        .unwrap();
+        let conn = open_shadow_cache(&case_dir.path().join(".inkant/cache.db")).unwrap();
+        conn.execute(
+            "INSERT INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at, chars_saved)
+             VALUES ('code-review', 'Local CR', NULL, 'prompt', '', 'code-review.md', 'h', 50, 1700000100, 12500)",
+            [],
+        )
+        .unwrap();
+        let earlier_snap = record_snapshot(&conn, "code-review", "EARLIER_LOCAL_V1", Some("v1"))
+            .unwrap()
+            .unwrap();
+        crate::set_snapshot_starred(&conn, earlier_snap, true).unwrap();
+
+        let case_backup = serde_json::json!({
+            "schema_version": 1,
+            "exported_at": 1_700_000_200u64,
+            "inkant_version": "0.1.0",
+            "assets": [
+                {
+                    "id": "Code-Review",
+                    "rel_path": "Code-Review.md",
+                    "markdown": "---\nid: Code-Review\ntitle: Restored Uppercase CR\n---\nRESTORED_UPPER_BODY\n",
+                    "content_hash": "h_new"
+                }
+            ]
+        });
+        let report = restore_vault_backup(
+            &serde_json::to_string(&case_backup).unwrap(),
+            case_dir.path(),
+            Some(&conn),
+            ConflictPolicy::Overwrite,
+        )
+        .expect("case overwrite ok");
+        assert_eq!(report.overwritten, 1);
+        assert_eq!(report.snapshotted, 1);
+
+        // Both the earlier starred snapshot AND the pre-overwrite baseline snapshot MUST be under `Code-Review`!
+        let migrated_snaps = list_snapshots(&conn, "Code-Review").unwrap();
+        assert_eq!(migrated_snaps.len(), 2);
+        assert!(
+            migrated_snaps
+                .iter()
+                .any(|s| s.starred && s.body == "EARLIER_LOCAL_V1")
+        );
+        assert!(
+            migrated_snaps
+                .iter()
+                .any(|s| s.body.contains("LOCAL_BODY_V2"))
+        );
+        assert!(list_snapshots(&conn, "code-review").unwrap().is_empty());
+
+        // Local usage stats MUST be preserved under `Code-Review` (never zeroed!)
+        let (uc, cs): (i64, i64) = conn
+            .query_row(
+                "SELECT use_count, chars_saved FROM assets WHERE id = 'Code-Review'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((uc, cs), (50, 12500));
+        let old_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE id = 'code-review'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_count, 0);
     }
 }

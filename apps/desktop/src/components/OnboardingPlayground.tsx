@@ -95,7 +95,7 @@ export function OnboardingPlayground({ onComplete }: OnboardingPlaygroundProps) 
       </div>
 
       {/* Single-canvas vertical step track (0 nested card frames) */}
-      <div className="divide-y px-5" style={{ borderColor: "var(--ink-border-subtle)" }}>
+      <div className="px-5">
         {/* Step 01 */}
         <div className="flex gap-3.5 py-4">
           <div className="flex flex-col items-center">
@@ -140,7 +140,10 @@ export function OnboardingPlayground({ onComplete }: OnboardingPlaygroundProps) 
         </div>
 
         {/* Step 02 */}
-        <div className="flex gap-3.5 py-4" style={{ borderColor: "var(--ink-border-subtle)" }}>
+        <div
+          className="flex gap-3.5 border-t py-4"
+          style={{ borderColor: "var(--ink-border-subtle)" }}
+        >
           <div className="flex flex-col items-center">
             {stepNode(2)}
             <div className="mt-1.5 w-px flex-1" style={{ backgroundColor: "var(--ink-border)" }} />
@@ -183,7 +186,10 @@ export function OnboardingPlayground({ onComplete }: OnboardingPlaygroundProps) 
         </div>
 
         {/* Step 03 */}
-        <div className="flex gap-3.5 py-4" style={{ borderColor: "var(--ink-border-subtle)" }}>
+        <div
+          className="flex gap-3.5 border-t py-4"
+          style={{ borderColor: "var(--ink-border-subtle)" }}
+        >
           <div className="flex flex-col items-center">{stepNode(3)}</div>
           <div className="min-w-0 flex-1 space-y-2">
             <div className="flex items-center justify-between text-[11px]">

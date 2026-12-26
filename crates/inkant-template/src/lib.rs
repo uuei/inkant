@@ -980,6 +980,10 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
         return is_public_unicast_v4(mapped);
     }
     let segs = v6.segments();
+    // RFC 2765 IPv4-translated prefix ::ffff:0:0/96 (explicitly blocked before global unicast gate)
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return false;
+    }
     // IPv4-compatible IPv6 ::a.b.c.d (excluding :: and ::1 already handled below)
     if segs[0..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
         let v4 = Ipv4Addr::new(
@@ -1004,6 +1008,11 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
     if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
         return false;
     }
+    // Require IANA Global Unicast range 2000::/3 (blocks ULA, link-local, multicast, loopback,
+    // unspecified, discard-only, and unassigned IANA blocks in depth, #55 P2-2).
+    if (segs[0] & 0xe000) != 0x2000 {
+        return false;
+    }
     // 6to4 2002::/16 (can embed private/loopback/metadata IPv4 addresses)
     if segs[0] == 0x2002 {
         return false;
@@ -1016,23 +1025,17 @@ fn is_public_unicast_v6(v6: Ipv6Addr) -> bool {
     if segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000 {
         return false;
     }
+    // ORCHID 2001:0010::/28 & ORCHIDv2 2001:0020::/28
+    if segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020) {
+        return false;
+    }
+    // Documentation 2001:db8::/32 (RFC 3849) & 3fff::/20 (RFC 9637)
+    if (segs[0] == 0x2001 && segs[1] == 0x0db8)
+        || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000)
+    {
+        return false;
+    }
     if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
-        return false;
-    }
-    // Unique Local Addresses fc00::/7
-    if (segs[0] & 0xfe00) == 0xfc00 {
-        return false;
-    }
-    // Link-Local fe80::/10 & deprecated Site-Local fec0::/10
-    if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    // Documentation 2001:db8::/32
-    if segs[0] == 0x2001 && segs[1] == 0x0db8 {
-        return false;
-    }
-    // Discard-Only 100::/64
-    if segs[0] == 0x0100 && segs[1..4] == [0, 0, 0] {
         return false;
     }
     true
@@ -1974,18 +1977,32 @@ mod tests {
             "fe80::1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:1.1.1.1",
             "64:ff9b::127.0.0.1",
             "64:ff9b:1::1",
             "2002:7f00:0001::1",
             "2002:a9fe:a9fe::1",
             "2001:0000::1",
             "2001:0002::1",
+            "2001:0010::1",
+            "2001:0020::1",
+            "2001:db8::1",
+            "3fff::1",
+            "4000::1",
+            "8000::1",
+            "100::1",
         ] {
             let ip: IpAddr = bad.parse().unwrap();
             assert!(!is_public_unicast_ip(ip), "expected `{bad}` to be blocked");
         }
         // Allowed public unicast IPs
-        for good in ["1.1.1.1", "93.184.216.34", "2606:4700:4700::1111"] {
+        for good in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+        ] {
             let ip: IpAddr = good.parse().unwrap();
             assert!(is_public_unicast_ip(ip), "expected `{good}` to be allowed");
         }

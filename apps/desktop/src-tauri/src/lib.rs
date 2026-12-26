@@ -34,8 +34,9 @@ use inkant_core::{
     AssetFrontmatter, AssetKind, BackupRestoreReport, ConflictPolicy, DiffLine, PromptDoc,
     SelfWriteFilter, SnapshotRecord, VariableSpec, VaultStats, export_vault_backup,
     is_windows_reserved_name, line_diff, list_snapshots, load_vault, open_shadow_cache,
-    query_vault_stats, record_asset_usage_with_chars, record_snapshot, reset_usage_stats,
-    restore_vault_backup, set_snapshot_starred, validate_asset_id, write_atomic_with_hash,
+    query_vault_stats, record_asset_usage_with_chars, record_milestone_snapshot, record_snapshot,
+    reset_usage_stats, restore_vault_backup, set_snapshot_starred, validate_asset_id,
+    write_atomic_with_hash,
 };
 use inkant_llm::{
     ArenaEntryResult, CompletionRequest, CompletionResult, LlmStreamEvent, ModelProfile,
@@ -730,6 +731,8 @@ pub struct SaveAssetPayload {
     #[serde(default)]
     pub pinned: bool,
     pub snapshot_label: Option<String>,
+    #[serde(default)]
+    pub star_snapshot: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1103,7 +1106,17 @@ fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<Pr
                 );
             }
         }
-        if let Err(err) = record_snapshot(
+        if payload.star_snapshot {
+            let label = payload.snapshot_label.as_deref().unwrap_or("里程碑");
+            if let Err(err) =
+                record_milestone_snapshot(&conn, &doc.frontmatter.id, &doc.body, label)
+            {
+                tracing::warn!(
+                    "Failed to record milestone snapshot for `{}`: {err}",
+                    doc.frontmatter.id
+                );
+            }
+        } else if let Err(err) = record_snapshot(
             &conn,
             &doc.frontmatter.id,
             &doc.body,
@@ -1982,7 +1995,7 @@ fn sanitize_export_filename(suggested_name: &str, mime: &str) -> Result<String, 
     }
 
     let final_name = if let Some((stem, ext)) = trimmed.rsplit_once('.') {
-        if stem.is_empty() || is_windows_reserved_name(stem) {
+        if stem.is_empty() || stem.ends_with([' ', '.']) || is_windows_reserved_name(stem) {
             return Err(format!("Invalid export filename stem `{trimmed}`"));
         }
         let ext_lower = ext.to_ascii_lowercase();
@@ -2005,16 +2018,35 @@ fn sanitize_export_filename(suggested_name: &str, mime: &str) -> Result<String, 
     Ok(final_name)
 }
 
-/// Decodes bounded Base64 data and saves it atomically (`create_new` collision avoidance +
-/// symlink guard) inside `dest_dir`, returning the written path.
-fn save_binary_file_to_dir(
+/// Hidden fallback export directory outside `load_vault`/`VaultWatcher` recursive Markdown scans
+/// so exported `.md` files are never re-ingested into the vault (#55 P1-2).
+fn fallback_export_dir(vault_dir: &Path) -> PathBuf {
+    vault_dir.join(".inkant").join("exports")
+}
+
+/// Writes already-validated bytes atomically (`create_new` collision avoidance) into `dest_dir`,
+/// checking `verify_no_symlink_ancestors` BEFORE `fs::create_dir_all` so a symlinked directory
+/// can never redirect subdirectory creation outside the intended path (#55 P1-2).
+fn write_binary_bytes_to_dir(
     dest_dir: &Path,
-    suggested_name: &str,
-    base64_data: &str,
-    mime: &str,
+    safe_name: &str,
+    bytes: &[u8],
 ) -> Result<PathBuf, String> {
-    let safe_name = sanitize_export_filename(suggested_name, mime)?;
-    let bytes = decode_base64_bounded(base64_data, MAX_BINARY_EXPORT_BYTES)?;
+    verify_no_symlink_ancestors(&dest_dir.join(safe_name))?;
+    if let Ok(meta) = fs::symlink_metadata(dest_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to export into symlinked directory `{}`",
+                dest_dir.display()
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "Export destination `{}` is not a directory",
+                dest_dir.display()
+            ));
+        }
+    }
 
     fs::create_dir_all(dest_dir).map_err(|e| {
         format!(
@@ -2022,12 +2054,12 @@ fn save_binary_file_to_dir(
             dest_dir.display()
         )
     })?;
-    verify_no_symlink_ancestors(&dest_dir.join(&safe_name))?;
+    verify_no_symlink_ancestors(&dest_dir.join(safe_name))?;
 
-    let (stem, ext) = safe_name.rsplit_once('.').unwrap_or((&safe_name, "bin"));
+    let (stem, ext) = safe_name.rsplit_once('.').unwrap_or((safe_name, "bin"));
     for attempt in 0usize..1000 {
         let candidate_name = if attempt == 0 {
-            safe_name.clone()
+            safe_name.to_string()
         } else {
             format!("{stem}-{}.{ext}", attempt + 1)
         };
@@ -2038,7 +2070,7 @@ fn save_binary_file_to_dir(
             .open(&candidate)
         {
             Ok(mut file) => {
-                file.write_all(&bytes)
+                file.write_all(bytes)
                     .map_err(|e| format!("failed to write exported file: {e}"))?;
                 let _ = file.sync_all();
                 return Ok(candidate);
@@ -2053,6 +2085,20 @@ fn save_binary_file_to_dir(
         }
     }
     Err("Failed to allocate unique export filename after 1000 attempts".to_string())
+}
+
+/// Decodes bounded Base64 data and saves it atomically (`create_new` collision avoidance +
+/// symlink-before-create_dir_all guard) inside `dest_dir`, returning the written path.
+#[cfg_attr(not(test), allow(dead_code))]
+fn save_binary_file_to_dir(
+    dest_dir: &Path,
+    suggested_name: &str,
+    base64_data: &str,
+    mime: &str,
+) -> Result<PathBuf, String> {
+    let safe_name = sanitize_export_filename(suggested_name, mime)?;
+    let bytes = decode_base64_bounded(base64_data, MAX_BINARY_EXPORT_BYTES)?;
+    write_binary_bytes_to_dir(dest_dir, &safe_name, &bytes)
 }
 
 fn show_spotlight_window(app: &AppHandle) {
@@ -2072,6 +2118,13 @@ fn show_spotlight_window(app: &AppHandle) {
     let _ = win.emit("spotlight-shown", ());
 }
 
+/// Notifies the Spotlight WebView before hiding so any in-flight LLM stream is cancelled
+/// immediately instead of continuing to burn tokens in the background (#54 P1-2).
+fn hide_spotlight_window(win: &tauri::WebviewWindow) {
+    let _ = win.emit("spotlight-hidden", ());
+    let _ = win.hide();
+}
+
 /// Toggles the resident Spotlight window: hides ONLY when both visible AND focused;
 /// if visible but unfocused (user clicked another app), raises & focuses immediately
 /// instead of requiring two `Alt+Space` presses (#41 Med#7).
@@ -2082,7 +2135,7 @@ fn toggle_spotlight_window(app: &AppHandle) {
     let visible = win.is_visible().unwrap_or(false);
     let focused = win.is_focused().unwrap_or(false);
     if visible && focused {
-        let _ = win.hide();
+        hide_spotlight_window(&win);
     } else {
         show_spotlight_window(app);
     }
@@ -2110,7 +2163,12 @@ fn setup_system_tray(app: &tauri::App) -> Result<(), tauri::Error> {
         .on_menu_event(|app_handle, event| match event.id().as_ref() {
             "tray_spotlight" => show_spotlight_window(app_handle),
             "tray_studio" => {
-                let _ = open_studio_window(app_handle.clone(), None);
+                // Spawn off the main event-loop / `global_event_listeners` lock thread to
+                // avoid Windows WebView2 `wry#583` deadlock when creating a new window (#55 P0-1).
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = open_studio_window(handle, None).await;
+                });
             }
             "tray_quit" => app_handle.exit(0),
             _ => {}
@@ -2846,15 +2904,20 @@ async fn save_binary_file_cmd(
         .download_dir()
         .ok()
         .filter(|dir| !dir.as_os_str().is_empty());
-    let fallback_dir = state.vault_dir.join("exports");
+    let fallback_dir = fallback_export_dir(&state.vault_dir);
 
     tokio::task::spawn_blocking(move || {
+        // Validate filename and decode Base64 ONCE before selecting destination directory so
+        // validation/decode errors are never swallowed and up to 16 MiB is never decoded twice (#55 P1-2).
+        let safe_name = sanitize_export_filename(&suggested_name, &mime)?;
+        let bytes = decode_base64_bounded(&base64_data, MAX_BINARY_EXPORT_BYTES)?;
+
         if let Some(ref dl_dir) = preferred_dir
-            && let Ok(saved) = save_binary_file_to_dir(dl_dir, &suggested_name, &base64_data, &mime)
+            && let Ok(saved) = write_binary_bytes_to_dir(dl_dir, &safe_name, &bytes)
         {
             return Ok(saved.to_string_lossy().into_owned());
         }
-        let saved = save_binary_file_to_dir(&fallback_dir, &suggested_name, &base64_data, &mime)?;
+        let saved = write_binary_bytes_to_dir(&fallback_dir, &safe_name, &bytes)?;
         Ok(saved.to_string_lossy().into_owned())
     })
     .await
@@ -2983,36 +3046,43 @@ async fn install_github_pack_cmd(
 
 /// Opens the lazy Studio window on demand (enforcing max 2 WebViews total;
 /// closing Studio destroys its WebView and reclaims RAM).
+///
+/// MUST remain `async` and run `WebviewWindowBuilder::build()` off the WebView2 UI STA thread
+/// to avoid the Windows `wry#583` synchronous-command window creation deadlock (#55 P0-1).
 #[tauri::command]
-fn open_studio_window(app: AppHandle, asset_id: Option<String>) -> Result<(), String> {
+async fn open_studio_window(app: AppHandle, asset_id: Option<String>) -> Result<(), String> {
     let clean_id = asset_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && validate_asset_id(s).is_ok())
         .map(str::to_string);
 
-    if let Some(existing) = app.get_webview_window("studio") {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        if let Some(id) = clean_id {
-            let _ = existing.emit("select-asset", id);
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Some(existing) = app.get_webview_window("studio") {
+            let _ = existing.unminimize();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            if let Some(id) = clean_id {
+                let _ = existing.emit("select-asset", id);
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
 
-    let url = match clean_id {
-        Some(id) => format!("index.html?mode=studio&assetId={id}"),
-        None => "index.html?mode=studio".to_string(),
-    };
-    WebviewWindowBuilder::new(&app, "studio", WebviewUrl::App(url.into()))
-        .title("Inkant Studio（墨咒工作台）")
-        .inner_size(1280.0, 820.0)
-        .min_inner_size(920.0, 620.0)
-        .center()
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        let url = match clean_id {
+            Some(id) => format!("index.html?mode=studio&assetId={id}"),
+            None => "index.html?mode=studio".to_string(),
+        };
+        WebviewWindowBuilder::new(&app, "studio", WebviewUrl::App(url.into()))
+            .title("Inkant Studio（墨咒工作台）")
+            .inner_size(1280.0, 820.0)
+            .min_inner_size(920.0, 620.0)
+            .center()
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Closes the lazy Studio window (reclaiming its WebView memory) and focuses Spotlight.
@@ -3046,7 +3116,7 @@ pub fn run() {
                 spotlight.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
-                        let _ = spotlight_handle.hide();
+                        hide_spotlight_window(&spotlight_handle);
                     }
                 });
             }
@@ -3214,6 +3284,7 @@ mod tests {
                 body: "Updated body {{ topic }}".to_string(),
                 pinned: false,
                 snapshot_label: Some("v2".to_string()),
+                star_snapshot: false,
             },
         )
         .expect("save in-place");
@@ -3234,6 +3305,7 @@ mod tests {
                 body: "Rule body".to_string(),
                 pinned: true,
                 snapshot_label: None,
+                star_snapshot: false,
             },
         )
         .expect("migrate kind");
@@ -3266,6 +3338,7 @@ mod tests {
                     body: "x".to_string(),
                     pinned: false,
                     snapshot_label: None,
+                    star_snapshot: false,
                 },
             )
             .is_err()
@@ -3284,6 +3357,7 @@ mod tests {
                     body: "x".to_string(),
                     pinned: false,
                     snapshot_label: None,
+                    star_snapshot: false,
                 },
             )
             .is_err()
@@ -3819,6 +3893,7 @@ mod tests {
                 body: "EDITED_V2_BODY {{ code }}".into(),
                 pinned: false,
                 snapshot_label: Some("v2".into()),
+                star_snapshot: false,
             },
         )
         .expect("first edit ok");
@@ -3894,6 +3969,7 @@ mod tests {
                 body: "Skill instructions for {{ task }}".into(),
                 pinned: false,
                 snapshot_label: None,
+                star_snapshot: false,
             },
         )
         .expect("save new skill");
@@ -4123,7 +4199,11 @@ mod tests {
             "../evil.png",
             "sub/evil.png",
             "CON.png",
+            "CON .png",
             "NUL.json",
+            "NUL   .json",
+            "PRN..png",
+            "foo .png",
             ".hidden.png",
             "payload.exe",
             "run.sh",
@@ -4144,6 +4224,118 @@ mod tests {
         assert_ne!(p1, p2);
         assert_eq!(fs::read(&p1).unwrap(), b"Hello");
         assert_eq!(fs::read(&p2).unwrap(), b"World");
+
+        // Fallback export directory MUST live under hidden `.inkant/exports` so exporting `.md`
+        // NEVER pollutes `load_vault` or gets re-ingested by `VaultWatcher` (#55 P1-2).
+        let vault_path = dir.path().join("vault");
+        let state = AppState::from_vault_dir(vault_path.clone()).expect("init state");
+        let fb_dir = fallback_export_dir(&state.vault_dir);
+        assert!(
+            fb_dir.ends_with(Path::new(".inkant").join("exports")),
+            "fallback dir must be hidden .inkant/exports, got {}",
+            fb_dir.display()
+        );
+        let exported_md = save_binary_file_to_dir(
+            &fb_dir,
+            "exported-card.md",
+            "LS0tCmlkOiBleHBvcnRlZC1jYXJkCnRpdGxlOiBFeHBvcnRlZAotLS0KCmJvZHkK",
+            "text/markdown",
+        )
+        .expect("save fallback md");
+        assert!(exported_md.exists());
+        assert_eq!(
+            load_vault(&state.vault_dir).unwrap().len(),
+            12,
+            "exported .md in .inkant/exports must NEVER pollute vault asset list"
+        );
+
+        // Symlinked ancestor / destination MUST be rejected BEFORE `fs::create_dir_all` creates
+        // any subdirectory inside the symlink target (#55 P1-2).
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-target");
+            fs::create_dir_all(&outside).unwrap();
+            let sym_dir = dir.path().join("sym-exports");
+            std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+
+            let nested_through_sym = sym_dir.join("nested-should-not-exist");
+            assert!(
+                save_binary_file_to_dir(&nested_through_sym, "escape.png", "SGVsbG8=", "image/png")
+                    .is_err(),
+                "exporting through symlinked ancestor must fail"
+            );
+            assert!(
+                !outside.join("nested-should-not-exist").exists(),
+                "verify_no_symlink_ancestors must run BEFORE fs::create_dir_all"
+            );
+            assert!(
+                save_binary_file_to_dir(&sym_dir, "escape.png", "SGVsbG8=", "image/png").is_err(),
+                "exporting directly into symlinked dir must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn save_asset_star_snapshot_records_auto_starred_milestone_even_on_same_body() {
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
+
+        let original_doc = state
+            .snapshot()
+            .get("code-review")
+            .expect("code-review exists")
+            .clone();
+
+        // First regular save
+        save_asset_in_state(
+            &state,
+            SaveAssetPayload {
+                id: "code-review".into(),
+                title: original_doc.frontmatter.title.clone(),
+                alias: original_doc.frontmatter.alias.clone(),
+                kind: original_doc.frontmatter.kind,
+                tags: original_doc.frontmatter.tags.clone(),
+                description: original_doc.frontmatter.description.clone(),
+                variables: original_doc.frontmatter.variables.clone(),
+                body: "STABLE_BODY_V1 {{ code }}".into(),
+                pinned: false,
+                snapshot_label: None,
+                star_snapshot: false,
+            },
+        )
+        .expect("regular save ok");
+
+        // Second save with IDENTICAL body hash + `star_snapshot: true` (Ctrl+Shift+S) MUST
+        // still insert a new starred milestone snapshot with the provided label (#54 P2-3).
+        save_asset_in_state(
+            &state,
+            SaveAssetPayload {
+                id: "code-review".into(),
+                title: original_doc.frontmatter.title,
+                alias: original_doc.frontmatter.alias,
+                kind: original_doc.frontmatter.kind,
+                tags: original_doc.frontmatter.tags,
+                description: original_doc.frontmatter.description,
+                variables: original_doc.frontmatter.variables,
+                body: "STABLE_BODY_V1 {{ code }}".into(),
+                pinned: false,
+                snapshot_label: Some("v1.0 稳定版".into()),
+                star_snapshot: true,
+            },
+        )
+        .expect("milestone save ok");
+
+        let conn = state.db.lock().unwrap();
+        let snaps = list_snapshots(&conn, "code-review").unwrap();
+        let milestone = snaps
+            .iter()
+            .find(|s| s.label.as_deref() == Some("v1.0 稳定版"))
+            .expect("milestone snapshot must be recorded even with unchanged body hash");
+        assert!(
+            milestone.starred,
+            "milestone snapshot recorded with star_snapshot=true must be starred"
+        );
+        assert_eq!(milestone.body, "STABLE_BODY_V1 {{ code }}");
     }
 
     #[test]

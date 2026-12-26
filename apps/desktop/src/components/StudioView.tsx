@@ -36,14 +36,13 @@ import { ShortcutCheatsheetModal } from "./ShortcutCheatsheetModal";
 import { StudioInspectorDrawer, type InspectorTab } from "./StudioInspectorDrawer";
 import { TelemetryHudBar } from "./TelemetryHudBar";
 import { TimeMachineModal } from "./TimeMachineModal";
-import { VariableMetaBar } from "./VariableMetaBar";
+import { VariableMetaBar, isValidVarName } from "./VariableMetaBar";
 import { VaultInsightsModal } from "./VaultInsightsModal";
 import { useTimedToast } from "../hooks/useTimedToast";
 import {
   estimateTokensFast,
   extractTemplateVariablesLocal,
   inkantApi,
-  redactSensitiveLocal,
   scanSensitiveLocal,
   type NormalizedQuickFix,
 } from "../lib/bridge";
@@ -55,6 +54,10 @@ import type {
   RenderResponse,
   VariableSpec,
 } from "../types";
+
+const EMPTY_STRINGS: string[] = [];
+
+type KindFilter = "all" | "pinned" | AssetKind | "playground";
 
 interface StudioViewProps {
   assets: AssetSummary[];
@@ -77,8 +80,13 @@ interface DraftBaseline {
 }
 
 type PendingNavigation =
-  | { type: "select-card"; id: string }
-  | { type: "back-spotlight" };
+  | { type: "select-card"; id: string; clearFilters?: boolean }
+  | { type: "back-spotlight" }
+  | { type: "create-new" }
+  | { type: "duplicate-active" }
+  | { type: "set-kind"; kind: KindFilter }
+  | { type: "set-tag"; tag: string | null }
+  | { type: "set-search"; query: string };
 
 function starterTemplateForKind(kind: AssetKind): {
   title: string;
@@ -317,6 +325,7 @@ export function StudioView({
     setSavedBaseline(nextBaseline);
 
     // Seed preview variables from defaults
+    previewEditedKeysRef.current.clear();
     const initPreview: Record<string, string> = {};
     for (const v of extractTemplateVariablesLocal(current.doc.body, nextVars)) {
       initPreview[v.name] = v.default ?? "";
@@ -371,6 +380,23 @@ export function StudioView({
     () => extractTemplateVariablesLocal(effectiveBody, variablesDraft),
     [effectiveBody, variablesDraft],
   );
+  const previewEditedKeysRef = useRef<Set<string>>(new Set());
+
+  // Sync VariableMetaBar defaults / newly added variables into Inspector preview (#54 P2-1)
+  useEffect(() => {
+    setPreviewVarValues((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const v of resolvedVarsForDraft) {
+        const def = v.default ?? "";
+        if (!previewEditedKeysRef.current.has(v.name) && next[v.name] !== def) {
+          next[v.name] = def;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [resolvedVarsForDraft]);
 
   const tokens = useMemo(() => estimateTokensFast(effectiveBody), [effectiveBody]);
   const findings = useMemo(() => scanSensitiveLocal(effectiveBody), [effectiveBody]);
@@ -451,12 +477,38 @@ export function StudioView({
       bodyOverride?: string,
       snapshotLabel?: string,
       expectedAssetId?: string,
+      starSnapshot?: boolean,
     ): Promise<boolean> => {
       const current = activeRef.current;
       if (!current) return false;
       const targetId = current.doc.frontmatter.id;
       if (expectedAssetId && expectedAssetId !== targetId) {
         return false;
+      }
+
+      // Validate variable identifiers & duplicates before persisting (#54 P1-1)
+      const seenVarNames = new Set<string>();
+      const nextVars: VariableSpec[] = [];
+      for (const v of variablesDraft) {
+        const trimmed = v.name.trim();
+        if (!trimmed) {
+          showToast("存在未命名的变量胶囊，请填写合法变量名或删除该行", "error", 3200);
+          return false;
+        }
+        if (!isValidVarName(trimmed)) {
+          showToast(
+            `变量名「${trimmed}」非法：仅支持字母/汉字/下划线开头且不含连字符或符号`,
+            "error",
+            3400,
+          );
+          return false;
+        }
+        if (seenVarNames.has(trimmed)) {
+          showToast(`存在重复变量名「${trimmed}」，请保持每个变量胶囊唯一`, "error", 3200);
+          return false;
+        }
+        seenVarNames.add(trimmed);
+        nextVars.push({ ...v, name: trimmed });
       }
 
       const nextTitle = titleDraft.trim() || current.doc.frontmatter.title;
@@ -468,7 +520,6 @@ export function StudioView({
       const nextTagsStr = nextTags.join(", ");
       const nextDesc = descriptionDraft.trim() || null;
       const nextBody = bodyOverride ?? bodyDraft;
-      const nextVars = variablesDraft.filter((v) => v.name.trim().length > 0);
       const nextVarsJson = JSON.stringify(nextVars);
 
       setSaving(true);
@@ -484,6 +535,7 @@ export function StudioView({
           variables: nextVars,
           body: nextBody,
           snapshot_label: snapshotLabel ?? null,
+          star_snapshot: starSnapshot ? true : undefined,
         });
 
         // Sync normalized draft values back to match savedBaseline — squashes #41 High#6 forever!
@@ -506,7 +558,12 @@ export function StudioView({
           });
         }
         await onReloadAssets();
-        showToast("已原子写入本地 Markdown 并留存时光机快照", "ok");
+        showToast(
+          starSnapshot
+            ? "已保存命名里程碑快照并自动星标"
+            : "已原子写入本地 Markdown 并留存时光机快照",
+          "ok",
+        );
         return true;
       } catch (err) {
         showToast(`保存失败：${String(err)}`, "error", 3200);
@@ -529,28 +586,7 @@ export function StudioView({
     ],
   );
 
-  const requestNavigate = useCallback(
-    (nav: PendingNavigation) => {
-      if (isDirty) {
-        setPendingNav(nav);
-        return;
-      }
-      if (nav.type === "select-card") setSelectedId(nav.id);
-      else onBackToSpotlight();
-    },
-    [isDirty, onBackToSpotlight],
-  );
-
-  const executePendingNav = useCallback(
-    (nav: PendingNavigation) => {
-      setPendingNav(null);
-      if (nav.type === "select-card") setSelectedId(nav.id);
-      else onBackToSpotlight();
-    },
-    [onBackToSpotlight],
-  );
-
-  const handleCreateNew = useCallback(async () => {
+  const performCreateNew = useCallback(async () => {
     const targetKind: AssetKind =
       kindFilter === "skill" || kindFilter === "rule" || kindFilter === "persona"
         ? kindFilter
@@ -584,7 +620,7 @@ export function StudioView({
     }
   }, [kindFilter, onReloadAssets, showToast]);
 
-  const handleDuplicateActive = useCallback(async () => {
+  const performDuplicateActive = useCallback(async () => {
     const current = activeRef.current;
     if (!current) return;
     let suffix = "copy";
@@ -626,6 +662,70 @@ export function StudioView({
     titleDraft,
     variablesDraft,
   ]);
+
+  const executePendingNav = useCallback(
+    (nav: PendingNavigation) => {
+      setPendingNav(null);
+      if (nav.type === "select-card") {
+        if (nav.clearFilters) {
+          setKindFilter("all");
+          setTagFilter(null);
+          setSearch("");
+        }
+        setSelectedId(nav.id);
+      } else if (nav.type === "back-spotlight") onBackToSpotlight();
+      else if (nav.type === "create-new") void performCreateNew();
+      else if (nav.type === "duplicate-active") void performDuplicateActive();
+      else if (nav.type === "set-kind") setKindFilter(nav.kind);
+      else if (nav.type === "set-tag") {
+        setTagFilter(nav.tag);
+        if (kindFilter === "playground") setKindFilter("all");
+      } else if (nav.type === "set-search") setSearch(nav.query);
+    },
+    [kindFilter, onBackToSpotlight, performCreateNew, performDuplicateActive],
+  );
+
+  const requestNavigate = useCallback(
+    (nav: PendingNavigation) => {
+      if (isDirty) {
+        setPendingNav(nav);
+        return;
+      }
+      executePendingNav(nav);
+    },
+    [executePendingNav, isDirty],
+  );
+
+  const handleCreateNew = useCallback(() => {
+    requestNavigate({ type: "create-new" });
+  }, [requestNavigate]);
+
+  const handleDuplicateActive = useCallback(() => {
+    requestNavigate({ type: "duplicate-active" });
+  }, [requestNavigate]);
+
+  const handleSearchChange = useCallback(
+    (nextQuery: string) => {
+      const current = activeRef.current;
+      if (isDirty && current) {
+        const q = nextQuery.trim().toLowerCase();
+        const fm = current.doc.frontmatter;
+        const stillMatches =
+          !q ||
+          fm.title.toLowerCase().includes(q) ||
+          (fm.alias ?? "").toLowerCase().includes(q) ||
+          fm.tags.some((t) => t.toLowerCase().includes(q)) ||
+          (fm.description ?? "").toLowerCase().includes(q) ||
+          current.doc.body.toLowerCase().includes(q);
+        if (!stillMatches) {
+          setPendingNav({ type: "set-search", query: nextQuery });
+          return;
+        }
+      }
+      setSearch(nextQuery);
+    },
+    [isDirty],
+  );
 
   const handleDeleteActive = async () => {
     if (!active || deleting) return;
@@ -670,6 +770,9 @@ export function StudioView({
     });
   }, []);
 
+  const bodyDraftRef = useRef(bodyDraft);
+  bodyDraftRef.current = bodyDraft;
+
   const handleApplyQuickFix = useCallback(
     (fix: NormalizedQuickFix) => {
       if (fix.kind === "add_undeclared_var") {
@@ -694,8 +797,26 @@ export function StudioView({
         setVariablesDraft((prev) => prev.filter((v) => v.name !== fix.varName));
         showToast(`已清理未使用变量 ${fix.varName}`, "ok");
       } else if (fix.kind === "redact_sensitive") {
-        setBodyDraft((prev) => redactSensitiveLocal(prev));
-        showToast("已将正文敏感信息替换为 [REDACTED:*]", "ok");
+        // Always delegate redaction to backend inkant-security in Tauri (#54 P1-4)
+        const targetId = activeIdRef.current;
+        const snapshotBody = bodyDraftRef.current;
+        if (!targetId) return;
+        void inkantApi
+          .redactSensitive(snapshotBody)
+          .then((redacted) => {
+            if (activeIdRef.current !== targetId) return;
+            if (redacted === snapshotBody) {
+              showToast("未发现可脱敏的敏感内容", "ok");
+              return;
+            }
+            setBodyDraft(redacted);
+            showToast("已将正文敏感信息替换为 [REDACTED:*]", "ok");
+          })
+          .catch((err) => {
+            if (activeIdRef.current === targetId) {
+              showToast(`脱敏失败：${String(err)}`, "error", 3000);
+            }
+          });
       } else if (fix.kind === "append_output_contract") {
         setBodyDraft((prev) =>
           prev.includes("## 输出约束")
@@ -708,8 +829,27 @@ export function StudioView({
     [showToast],
   );
 
-  // Full Studio keyboard workflow (#39 P0-2)
+  // Full Studio keyboard workflow (#39 P0-2, #54 P1-5)
   useEffect(() => {
+    const closeNonPaletteModals = () => {
+      setTimeMachineOpen(false);
+      setShareOpen(false);
+      setAgentHubOpen(false);
+      setInsightsOpen(false);
+    };
+
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target.isContentEditable ||
+        Boolean(target.closest(".cm-editor"))
+      );
+    };
+
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       const mod = e.ctrlKey || e.metaKey;
@@ -718,12 +858,14 @@ export function StudioView({
 
       if (key === "k" && !e.shiftKey) {
         e.preventDefault();
+        closeNonPaletteModals();
         setShortcutsOpen(false);
         setPaletteOpen((v) => !v);
         return;
       }
       if (e.key === "/") {
         e.preventDefault();
+        closeNonPaletteModals();
         setPaletteOpen(false);
         setShortcutsOpen((v) => !v);
         return;
@@ -741,6 +883,8 @@ export function StudioView({
         return;
       }
 
+      const editingText = isEditableTarget(e.target);
+
       if (key === "s" && e.shiftKey) {
         e.preventDefault();
         if (activeRef.current) {
@@ -752,17 +896,18 @@ export function StudioView({
         void handleSave();
       } else if (key === "n" && !e.shiftKey) {
         e.preventDefault();
-        void handleCreateNew();
-      } else if (key === "d" && !e.shiftKey) {
+        handleCreateNew();
+      } else if (key === "d" && e.shiftKey) {
+        // Upgraded from Ctrl+D to Ctrl+Shift+D so editor Ctrl+D word-select/delete is never hijacked (#54 P1-5a)
         e.preventDefault();
-        void handleDuplicateActive();
+        handleDuplicateActive();
       } else if (key === "p" && !e.shiftKey) {
         e.preventDefault();
         toggleInspector();
       } else if (key === "l" && !e.shiftKey) {
         e.preventDefault();
         toggleAiLab();
-      } else if (key === "h" && !e.shiftKey) {
+      } else if (key === "h" && !e.shiftKey && !editingText) {
         e.preventDefault();
         if (activeRef.current) setTimeMachineOpen(true);
       }
@@ -842,9 +987,9 @@ export function StudioView({
         id: "dup-card",
         label: "克隆复制当前卡片",
         group: "卡片",
-        shortcut: `${mod}+D`,
+        shortcut: `${mod}+⇧+D`,
         keywords: "duplicate clone 复制",
-        action: () => void handleDuplicateActive(),
+        action: () => handleDuplicateActive(),
       },
       {
         id: "toggle-pin",
@@ -1035,7 +1180,7 @@ export function StudioView({
                   key={nav.id}
                   type="button"
                   data-testid={`nav-${nav.id}`}
-                  onClick={() => setKindFilter(nav.id as typeof kindFilter)}
+                  onClick={() => requestNavigate({ type: "set-kind", kind: nav.id as KindFilter })}
                   className="flex w-full items-center justify-between rounded-[6px] px-2 py-1.5 transition"
                   style={{
                     backgroundColor: current ? "var(--ink-accent-soft)" : "transparent",
@@ -1074,10 +1219,12 @@ export function StudioView({
                     <button
                       key={t.tag}
                       type="button"
-                      onClick={() => {
-                        setTagFilter((prev) => (prev === t.tag ? null : t.tag));
-                        if (kindFilter === "playground") setKindFilter("all");
-                      }}
+                      onClick={() =>
+                        requestNavigate({
+                          type: "set-tag",
+                          tag: activeTag ? null : t.tag,
+                        })
+                      }
                       className="rounded-[4px] border px-1.5 py-0.5 text-[10.5px] transition"
                       style={{
                         borderColor: activeTag ? "var(--ink-include-border)" : "var(--ink-border-subtle)",
@@ -1099,7 +1246,7 @@ export function StudioView({
             <button
               type="button"
               data-testid="nav-playground"
-              onClick={() => setKindFilter("playground")}
+              onClick={() => requestNavigate({ type: "set-kind", kind: "playground" })}
               className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 transition"
               style={{
                 backgroundColor: kindFilter === "playground" ? "var(--ink-accent-soft)" : "transparent",
@@ -1193,7 +1340,7 @@ export function StudioView({
                   />
                   <input
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={(e) => handleSearchChange(e.target.value)}
                     placeholder="筛选卡片..."
                     className="ink-input w-full py-1 pl-7 pr-2 text-xs"
                   />
@@ -1201,7 +1348,7 @@ export function StudioView({
                 <button
                   type="button"
                   data-testid="new-card-btn"
-                  onClick={() => void handleCreateNew()}
+                  onClick={() => handleCreateNew()}
                   className="ink-btn-primary shrink-0 p-1.5"
                   title={`新建卡片 (${mod}+N)`}
                   aria-label="新建提示词"
@@ -1417,9 +1564,9 @@ export function StudioView({
                       <button
                         type="button"
                         data-testid="duplicate-card-btn"
-                        onClick={() => void handleDuplicateActive()}
+                        onClick={() => handleDuplicateActive()}
                         className="ink-btn p-1.5"
-                        title={`克隆复制当前卡片 (${mod}+D)`}
+                        title={`克隆复制当前卡片 (${mod}+⇧+D)`}
                         aria-label="复制当前卡片"
                       >
                         <CopyPlus className="h-3.5 w-3.5" />
@@ -1561,9 +1708,18 @@ export function StudioView({
                         value={milestoneLabel}
                         onChange={(e) => setMilestoneLabel(e.target.value)}
                         onKeyDown={(e) => {
+                          const native = e.nativeEvent as globalThis.KeyboardEvent & {
+                            keyCode?: number;
+                          };
+                          if (native.isComposing || native.keyCode === 229) return;
                           if (e.key === "Enter") {
                             e.preventDefault();
-                            void handleSave(undefined, milestoneLabel.trim() || "里程碑快照");
+                            void handleSave(
+                              undefined,
+                              milestoneLabel.trim() || "里程碑快照",
+                              undefined,
+                              true,
+                            );
                             setMilestoneOpen(false);
                           } else if (e.key === "Escape") {
                             setMilestoneOpen(false);
@@ -1575,7 +1731,12 @@ export function StudioView({
                       <button
                         type="button"
                         onClick={() => {
-                          void handleSave(undefined, milestoneLabel.trim() || "里程碑快照");
+                          void handleSave(
+                            undefined,
+                            milestoneLabel.trim() || "里程碑快照",
+                            undefined,
+                            true,
+                          );
                           setMilestoneOpen(false);
                         }}
                         className="ink-btn-primary px-2.5 py-0.5 text-[11px]"
@@ -1594,6 +1755,7 @@ export function StudioView({
 
                   {/* Metadata & Visual Variable Capsule Bar */}
                   <VariableMetaBar
+                    key={active.doc.frontmatter.id}
                     kind={kindDraft}
                     onChangeKind={setKindDraft}
                     pinned={pinnedDraft}
@@ -1604,8 +1766,8 @@ export function StudioView({
                     onChangeTags={setTagsDraft}
                     variables={variablesDraft}
                     onChangeVariables={setVariablesDraft}
-                    undeclaredVars={healthReport?.undeclared_vars ?? []}
-                    unusedVars={healthReport?.unused_vars ?? []}
+                    undeclaredVars={healthReport?.undeclared_vars ?? EMPTY_STRINGS}
+                    unusedVars={healthReport?.unused_vars ?? EMPTY_STRINGS}
                     onInsertVarInBody={(varName) => insertChip(`{{ ${varName} }}`)}
                   />
 
@@ -1704,7 +1866,7 @@ export function StudioView({
                         dark={dark}
                         value={effectiveBody}
                         onChange={setBodyDraft}
-                        danglingIncludes={healthReport?.dangling_includes ?? []}
+                        danglingIncludes={healthReport?.dangling_includes ?? EMPTY_STRINGS}
                         onCursorChange={setCursorPos}
                       />
                     )}
@@ -1758,9 +1920,10 @@ export function StudioView({
                   onChangeTab={setInspectorTab}
                   variables={resolvedVarsForDraft}
                   previewVarValues={previewVarValues}
-                  onChangePreviewVar={(name, val) =>
-                    setPreviewVarValues((prev) => ({ ...prev, [name]: val }))
-                  }
+                  onChangePreviewVar={(name, val) => {
+                    previewEditedKeysRef.current.add(name);
+                    setPreviewVarValues((prev) => ({ ...prev, [name]: val }));
+                  }}
                   renderRes={previewRender}
                   renderError={previewRenderError}
                   healthReport={healthReport}
@@ -1852,12 +2015,7 @@ export function StudioView({
         open={insightsOpen}
         onClose={() => setInsightsOpen(false)}
         onAssetsMutated={onReloadAssets}
-        onJumpToAsset={(id) => {
-          setKindFilter("all");
-          setTagFilter(null);
-          setSearch("");
-          requestNavigate({ type: "select-card", id });
-        }}
+        onJumpToAsset={(id) => requestNavigate({ type: "select-card", id, clearFilters: true })}
       />
 
       <CommandPaletteModal
@@ -1865,12 +2023,7 @@ export function StudioView({
         onClose={() => setPaletteOpen(false)}
         commands={paletteCommands}
         assets={assets}
-        onSelectAsset={(id) => {
-          setKindFilter("all");
-          setTagFilter(null);
-          setSearch("");
-          requestNavigate({ type: "select-card", id });
-        }}
+        onSelectAsset={(id) => requestNavigate({ type: "select-card", id, clearFilters: true })}
       />
 
       <ShortcutCheatsheetModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />

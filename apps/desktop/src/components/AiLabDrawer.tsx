@@ -87,6 +87,8 @@ export function AiLabDrawer({
   const arenaReqIdRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
   const deepPolishRunIdRef = useRef<string | null>(null);
+  const promptBodyRef = useRef(promptBody);
+  promptBodyRef.current = promptBody;
 
   useEffect(() => {
     if (!open) return;
@@ -130,6 +132,22 @@ export function AiLabDrawer({
     };
   }, [open, promptBody]);
 
+  // Cancel any in-flight Arena / Deep Polish stream when drawer closes (#54 P1-3)
+  useEffect(() => {
+    if (open) return;
+    if (activeRunIdRef.current) {
+      void inkantApi.cancelLlmRun(activeRunIdRef.current);
+      activeRunIdRef.current = null;
+    }
+    if (deepPolishRunIdRef.current) {
+      void inkantApi.cancelLlmRun(deepPolishRunIdRef.current);
+      deepPolishRunIdRef.current = null;
+    }
+    arenaReqIdRef.current += 1;
+    setRunningArena(false);
+    setDeepPolishing(false);
+  }, [open]);
+
   // Cancel any in-flight stream when switching card or unmounting
   useEffect(() => {
     if (activeRunIdRef.current) {
@@ -160,9 +178,11 @@ export function AiLabDrawer({
     };
   }, []);
 
-  // Winner telemetry badges computed once >=2 models finish cleanly
+  // Winner telemetry badges computed once >=2 models finish cleanly (never awarding cancelled stubs)
   const winners = useMemo(() => {
-    const done = arenaCards.filter((c) => c.status === "done" && c.text.trim().length > 0);
+    const done = arenaCards.filter(
+      (c) => c.status === "done" && !c.cancelled && c.text.trim().length > 0,
+    );
     if (done.length < 2) {
       return { fastestTtftId: null, fastestTpsId: null, lowestCostId: null };
     }
@@ -345,7 +365,8 @@ export function AiLabDrawer({
     const runId = createRunId("polish");
     deepPolishRunIdRef.current = runId;
     try {
-      const metaPrompt = `请将下面这条提示词模板重构为高信噪比、结构清晰的专业版本，保留原有 {{ 变量 }} 与 @include(...) 占位符，直接输出改进后的完整提示词，不要附加解释：\n\n${promptBody}`;
+      const snapshotInput = promptBodyRef.current;
+      const metaPrompt = `请将下面这条提示词模板重构为高信噪比、结构清晰的专业版本，保留原有 {{ 变量 }} 与 @include(...) 占位符，直接输出改进后的完整提示词，不要附加解释：\n\n${snapshotInput}`;
       const res = await inkantApi.streamQuickCompletion(
         { runId, modelId: readyCloudModel.profile.id, userPrompt: metaPrompt },
         () => {},
@@ -353,9 +374,11 @@ export function AiLabDrawer({
       if (deepPolishRunIdRef.current !== runId) return;
       const cleaned = res.text.trim();
       if (cleaned) {
-        const diff = await inkantApi.diffTexts(promptBody.trim(), cleaned);
+        const latestBody = promptBodyRef.current.trim();
+        const diff = await inkantApi.diffTexts(latestBody, cleaned);
+        if (deepPolishRunIdRef.current !== runId) return;
         setPolishResult((prev) => ({
-          original: promptBody.trim(),
+          original: latestBody,
           polished: cleaned,
           diff,
           diagnostics: prev?.diagnostics ?? [],
@@ -368,6 +391,7 @@ export function AiLabDrawer({
         showToast(`已由 ${readyCloudModel.profile.display_name} 生成深度炼丹 Diff`, "ok");
       }
     } catch (err) {
+      if (deepPolishRunIdRef.current !== runId) return;
       showToast(`AI 深度炼丹失败：${String(err)}`, "error", 3000);
     } finally {
       if (deepPolishRunIdRef.current === runId) {

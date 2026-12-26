@@ -40,7 +40,7 @@ export function ShortcutCheatsheetModal({ open, onClose }: ShortcutCheatsheetMod
         { keys: [mod, "S"], desc: "原子保存并留存时光机快照" },
         { keys: [mod, "⇧", "S"], desc: "保存命名里程碑快照（自动星标）" },
         { keys: [mod, "N"], desc: "新建卡片（自动适配当前分类）" },
-        { keys: [mod, "D"], desc: "克隆复制当前卡片（含变量/标签）" },
+        { keys: [mod, "⇧", "D"], desc: "克隆复制当前卡片（含变量/标签）" },
         { keys: [mod, "P"], desc: "开关实时试填预览 / 成本 / 体检抽屉" },
         { keys: [mod, "L"], desc: "开关 AI 实验室（炼丹 & 并发赛马）" },
         { keys: [mod, "H"], desc: "打开历史时光机红绿 Diff" },

@@ -222,7 +222,7 @@ export function TimeMachineModal({
                     <button
                       type="button"
                       onClick={() => setSelectedId(snap.id)}
-                      className="min-w-0 flex-1 text-left outline-none"
+                      className="min-w-0 flex-1 rounded-[4px] text-left focus-visible:outline-2 focus-visible:outline-[var(--ink-accent)]"
                     >
                       <div className="truncate text-xs font-medium" style={{ color: "var(--ink-fg)" }}>
                         {snap.label || `快照 #${snap.id}`}

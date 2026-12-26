@@ -44,6 +44,7 @@ export interface SaveAssetPayload {
   body: string;
   pinned?: boolean;
   snapshot_label?: string | null;
+  star_snapshot?: boolean;
 }
 
 export interface Utf16Span {

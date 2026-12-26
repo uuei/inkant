@@ -273,6 +273,17 @@ function wrapBodyForCard(body: string): { lines: string[]; truncated: boolean } 
   return { lines: allWrapped, truncated: false };
 }
 
+/** Measures approximate pixel width of a 14px monospace span: ASCII half-width = 8.4px, CJK/fullwidth = 14.0px (#54 P1-6). */
+function measureMonoPx14(text: string): number {
+  let px = 0;
+  for (const ch of text) {
+    const w = codePointVisualWidth(ch.codePointAt(0) ?? 0);
+    if (w === 2) px += 14.0;
+    else if (w === 1) px += 8.4;
+  }
+  return px;
+}
+
 function buildLineSvgWithPills(
   line: string,
   xStart: number,
@@ -280,25 +291,24 @@ function buildLineSvgWithPills(
   theme: SkinTheme,
 ): string {
   if (line.length === 0) return "";
-  const unitPx = 8.4; // 14px monospace half-width column
   const parts = line.split(TOKEN_SPLIT_RE).filter((p) => p.length > 0);
   const pills: string[] = [];
-  let cursorUnits = 0;
+  let cursorPx = 0;
 
   const tspans = parts
     .map((part) => {
-      const units = visualWidthOf(part);
+      const partPx = measureMonoPx14(part);
       const isPill = part.startsWith("{{") || part.startsWith("@include(");
       if (isPill) {
-        const rx = xStart + cursorUnits * unitPx - 3;
-        const rw = Math.max(18, units * unitPx + 6);
+        const rx = xStart + cursorPx - 3;
+        const rw = Math.max(18, partPx + 6);
         pills.push(
           `  <rect x="${rx.toFixed(1)}" y="${(yBaseline - 14.5).toFixed(1)}" width="${rw.toFixed(1)}" height="19" rx="4" fill="${theme.chipBg}" stroke="${theme.chipBorder}" stroke-width="0.9"/>`,
         );
-        cursorUnits += units;
+        cursorPx += partPx;
         return `<tspan fill="${theme.accent}" font-weight="700">${escapeXml(part)}</tspan>`;
       }
-      cursorUnits += units;
+      cursorPx += partPx;
       return `<tspan>${escapeXml(part)}</tspan>`;
     })
     .join("");
@@ -333,7 +343,7 @@ export function ShareCardModal({ open, onClose, doc }: ShareCardModalProps) {
     const bodyHeight = Math.max(1, wrappedBody.lines.length) * lineHeight;
     const footerTopY = bodyStartY + bodyHeight + 22;
     const cardH = footerTopY + 72 - cardY;
-    const height = Math.max(460, cardY + cardH + 40);
+    const height = cardY + cardH + 40;
 
     const bodySvg = wrappedBody.lines
       .map((line, idx) =>

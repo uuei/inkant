@@ -23,7 +23,7 @@
   --ink-fg: #1f1b16;
   --ink-fg-secondary: #4a4238;
   --ink-fg-muted: #6e6458;
-  --ink-fg-faint: #978c7e;
+  --ink-fg-faint: #7b7063;
   --ink-muted: var(--ink-fg-muted);
 
   /* Hairline Borders & Top Specular Highlight */
@@ -85,7 +85,7 @@
   --ink-fg: #eceff4;
   --ink-fg-secondary: #b4bccb;
   --ink-fg-muted: #7c8598;
-  --ink-fg-faint: #545d6e;
+  --ink-fg-faint: #737d91;
   --ink-muted: var(--ink-fg-muted);
 
   /* Hairline Borders & Top Specular Highlight */
@@ -450,6 +450,15 @@ textarea {
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+.ink-btn:focus-visible,
+.ink-btn-primary:focus-visible,
+.ink-switch:focus-visible,
+.ink-checkbox:focus-visible {
+  outline: 2px solid var(--ink-accent);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px var(--ink-accent-ring);
+}
 }
 
 @keyframes inkModalIn {
@@ -464,7 +473,8 @@ textarea {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ink-modal {
+  .ink-modal,
+  .ink-stream-cursor {
     animation: none;
   }
 }
