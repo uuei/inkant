@@ -21,5 +21,9 @@ inkant-os.workspace = true
 inkant-search.workspace = true
 inkant-security.workspace = true
 inkant-template.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

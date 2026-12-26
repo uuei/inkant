@@ -7,6 +7,7 @@ export interface VariableSpec {
   options: string[];
   default?: string | null;
   source?: string | null;
+  remember?: boolean | null;
 }
 
 export interface AssetFrontmatter {
@@ -17,6 +18,7 @@ export interface AssetFrontmatter {
   tags: string[];
   description?: string | null;
   variables: VariableSpec[];
+  pinned?: boolean;
 }
 
 export interface PromptDoc {
@@ -31,9 +33,29 @@ export interface AssetSummary {
   resolved_variables: VariableSpec[];
 }
 
+export interface SaveAssetPayload {
+  id: string;
+  title: string;
+  alias?: string | null;
+  kind: AssetKind;
+  tags: string[];
+  description?: string | null;
+  variables: VariableSpec[];
+  body: string;
+  pinned?: boolean;
+  snapshot_label?: string | null;
+}
+
 export interface Utf16Span {
   start: number;
   end: number;
+}
+
+export interface SearchFilter {
+  kind?: AssetKind | null;
+  tag?: string | null;
+  pinned_only?: boolean;
+  frequent_only?: boolean;
 }
 
 export interface SearchHit {
@@ -45,6 +67,8 @@ export interface SearchHit {
   score: number;
   title_highlights: Utf16Span[];
   matched_fulltext: boolean;
+  pinned?: boolean;
+  use_count?: number;
 }
 
 export type SensitiveKind =
@@ -90,11 +114,55 @@ export interface DiffLine {
   text: string;
 }
 
+export type LintQuickFix =
+  | "RedactSensitive"
+  | "AppendOutputContract"
+  | "redact_sensitive"
+  | "append_output_contract"
+  | { AddUndeclaredVar: string }
+  | { RemoveUnusedVar: string }
+  | { add_undeclared_var: string }
+  | { remove_unused_var: string }
+  | { kind: "add_undeclared_var"; var_name: string }
+  | { kind: "remove_unused_var"; var_name: string }
+  | { kind: "redact_sensitive" }
+  | { kind: "append_output_contract" }
+  | { type: string; value?: string; var_name?: string; name?: string };
+
 export interface LintDiagnostic {
   severity: "error" | "warning" | "info" | string;
   code: string;
   message: string;
   suggestion: string;
+  quick_fix?: LintQuickFix | null;
+}
+
+export interface ModelCostEstimate {
+  model_id: string;
+  display_name: string;
+  input_tokens?: number;
+  single_call_usd?: number;
+  per_1k_calls_usd?: number;
+  per_call_usd?: number;
+  per_thousand_usd?: number;
+  cost_per_call_usd?: number;
+  cost_per_1k_usd?: number;
+  context_window?: number;
+  context_ratio?: number;
+}
+
+export interface PromptHealthReport {
+  score: number;
+  grade: string;
+  diagnostics: LintDiagnostic[];
+  cost_estimates: ModelCostEstimate[];
+  fast_tokens?: number;
+  dangling_includes?: string[];
+  cyclic_includes?: string[];
+  undeclared_vars?: string[];
+  unused_vars?: string[];
+  syntax_error?: string | null;
+  resolved_includes?: string[];
 }
 
 export interface PolishSuggestion {
@@ -141,7 +209,47 @@ export interface CompletionResult {
   display_name: string;
   text: string;
   metrics: StreamMetrics;
+  cancelled?: boolean;
 }
+
+export type LlmStreamEvent =
+  | {
+      event: "started";
+      data: {
+        run_id: string;
+        model_id: string;
+        display_name: string;
+      };
+    }
+  | {
+      event: "delta";
+      data: {
+        run_id: string;
+        model_id: string;
+        delta: string;
+        ttft_ms: number;
+        elapsed_ms: number;
+        output_tokens: number;
+        tps: number;
+        estimated_cost_usd: number;
+      };
+    }
+  | {
+      event: "finished";
+      data: {
+        run_id: string;
+        model_id: string;
+        result: CompletionResult;
+      };
+    }
+  | {
+      event: "error";
+      data: {
+        run_id: string;
+        model_id: string;
+        message: string;
+      };
+    };
 
 export interface ArenaEntryResult {
   model_id: string;
@@ -157,13 +265,14 @@ export type McpClientTarget =
   | "antigravity"
   | "cherry-studio";
 
-export type ImportFormat = "raycast" | "cherry" | "csv" | "obsidian";
+export type ImportFormat = "raycast" | "cherry" | "csv" | "obsidian" | "inkant-md";
 
 export interface GitRepoPreview {
   repo_path: string;
   branch: string;
   diff_bytes: number;
   diff_preview: string;
+  diff?: string;
 }
 
 export interface PinnedGitProject {
@@ -171,4 +280,68 @@ export interface PinnedGitProject {
   path: string;
   branch: string;
   sampleDiff: string;
+}
+
+export interface BootstrapInfo {
+  version: string;
+  os: string;
+  default_hotkey: string;
+  vault_path: string;
+  hotkey_registered?: boolean;
+  hotkey_error?: string | null;
+}
+
+export interface PasteAndHideResponse {
+  mode: "tauri" | "browser";
+  pasted: boolean;
+  restore_outcome: string;
+}
+
+export interface TopAssetStat {
+  id: string;
+  title: string;
+  alias?: string | null;
+  kind?: AssetKind;
+  use_count: number;
+  chars_saved: number;
+  pinned?: boolean;
+}
+
+export interface TagCount {
+  tag: string;
+  count: number;
+}
+
+export interface DailyUsagePoint {
+  day: string;
+  uses: number;
+  chars_saved: number;
+}
+
+export interface VaultStats {
+  total_assets: number;
+  prompt_count?: number;
+  persona_count?: number;
+  skill_count?: number;
+  rule_count?: number;
+  by_kind?: Record<string, number>;
+  pinned_count: number;
+  total_uses: number;
+  total_chars_saved: number;
+  estimated_minutes_saved: number;
+  top_assets: TopAssetStat[];
+  top_tags: TagCount[];
+  daily_series_14d: DailyUsagePoint[];
+}
+
+export type BackupConflictPolicy = "skip" | "rename" | "overwrite";
+
+export interface BackupRestoreReport {
+  imported?: number;
+  created?: number;
+  renamed?: number;
+  overwritten?: number;
+  skipped?: number;
+  total?: number;
+  errors?: string[];
 }

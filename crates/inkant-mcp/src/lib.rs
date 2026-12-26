@@ -17,7 +17,7 @@
 //!   `capture_prompt`), and Resources (`prompt://<id>`, `persona://<id>`, `skill://<id>`, `rule://<id>`).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -35,10 +35,10 @@ use axum::response::{IntoResponse, Response};
 use inkant_core::watcher::{VaultEvent, VaultWatcher};
 use inkant_core::{
     AssetFrontmatter, AssetKind, PromptDoc, SelfWriteFilter, load_vault, open_shadow_cache,
-    record_asset_usage, validate_asset_id,
+    record_asset_usage_with_chars, validate_asset_id,
 };
 use inkant_search::{SearchEngine, SearchHit, search_fts5, search_hot_path};
-use inkant_template::{RenderContext, render_fast};
+use inkant_template::{RenderContext, render_fast, resolve_variable_specs};
 use rand::RngExt;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, GetPromptRequestParams,
@@ -212,19 +212,19 @@ pub struct McpPromptDescriptor {
     pub arguments: Vec<String>,
 }
 
-/// Lists all vault documents as compact MCP prompt descriptors.
+/// Lists all vault documents as compact MCP prompt descriptors, exposing both
+/// explicitly declared frontmatter variables and implicit template variables (#41 Med#8).
 pub fn list_prompts(docs: &[PromptDoc]) -> Vec<McpPromptDescriptor> {
     docs.iter()
-        .map(|d| McpPromptDescriptor {
-            name: d.frontmatter.id.clone(),
-            title: d.frontmatter.title.clone(),
-            description: d.frontmatter.description.clone(),
-            arguments: d
-                .frontmatter
-                .variables
-                .iter()
-                .map(|v| v.name.clone())
-                .collect(),
+        .map(|d| {
+            let specs =
+                resolve_variable_specs(d).unwrap_or_else(|_| d.frontmatter.variables.clone());
+            McpPromptDescriptor {
+                name: d.frontmatter.id.clone(),
+                title: d.frontmatter.title.clone(),
+                description: d.frontmatter.description.clone(),
+                arguments: specs.into_iter().map(|v| v.name).collect(),
+            }
         })
         .collect()
 }
@@ -360,7 +360,7 @@ fn open_readonly_wal_connection(db_path: &Path) -> Option<Connection> {
 
 enum BgDbOp {
     InitialSync,
-    RecordUse(String),
+    RecordUse { asset_id: String, chars_saved: u64 },
 }
 
 /// Shared resident state for [`InkantMcpServer`] across stdio & multi-session Streamable HTTP.
@@ -448,8 +448,11 @@ impl McpState {
                     BgDbOp::InitialSync => {
                         state.run_initial_db_sync();
                     }
-                    BgDbOp::RecordUse(id) => {
-                        state.apply_record_use_blocking(&id);
+                    BgDbOp::RecordUse {
+                        asset_id,
+                        chars_saved,
+                    } => {
+                        state.apply_record_use_blocking(&asset_id, chars_saved);
                     }
                 }
             }
@@ -518,7 +521,7 @@ impl McpState {
         self.db_ready_notify.notify_waiters();
     }
 
-    fn apply_record_use_blocking(&self, asset_id: &str) {
+    fn apply_record_use_blocking(&self, asset_id: &str, chars_saved: u64) {
         let db_path = self.db_path();
         let mut db_guard = self.db.lock().unwrap_or_else(|e| e.into_inner());
         if db_guard.is_none() {
@@ -531,9 +534,9 @@ impl McpState {
             }
         }
         if let Some(conn) = db_guard.as_mut()
-            && let Err(err) = record_asset_usage(conn, asset_id)
+            && let Err(err) = record_asset_usage_with_chars(conn, asset_id, chars_saved)
         {
-            tracing::debug!("MCP record_asset_usage failed for `{asset_id}`: {err}");
+            tracing::debug!("MCP record_asset_usage_with_chars failed for `{asset_id}`: {err}");
         }
         let mut search = self.search.write().unwrap_or_else(|e| e.into_inner());
         search.record_local_use(asset_id);
@@ -609,7 +612,7 @@ impl McpState {
         Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    fn record_usage_async(self: &Arc<Self>, asset_id: &str) {
+    fn record_usage_async(self: &Arc<Self>, asset_id: &str, chars_saved: u64) {
         self.ensure_background_workers();
         if let Some(tx) = self
             .usage_tx
@@ -617,28 +620,33 @@ impl McpState {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let _ = tx.send(BgDbOp::RecordUse(asset_id.to_string()));
+            let _ = tx.send(BgDbOp::RecordUse {
+                asset_id: asset_id.to_string(),
+                chars_saved,
+            });
         }
     }
 
-    /// Hybrid MCP search:
+    /// Hybrid MCP search using unified Reciprocal Rank Fusion (RRF) matching `SearchEngine::search_hybrid` (#41 Opt#5):
     /// 1. Sub-millisecond in-memory hot index (`alias` / Pinyin initials / `nucleo` / tags)
-    /// 2. When `hits.len() < limit`, supplements with persistent read-only WAL SQLite FTS5
-    ///    (`search_fts5`) inside `tokio::task::spawn_blocking` (zero O(N) body scan, zero async stall).
+    /// 2. Persistent read-only WAL SQLite FTS5 (`search_fts5`) inside `tokio::task::spawn_blocking`
+    /// 3. Single-source-of-truth `SearchEngine::fuse_rrf_hits` so weak fuzzy matches never eclipse exact FTS5 hits.
     async fn search_hybrid_async(self: &Arc<Self>, query: &str, limit: usize) -> Vec<SearchHit> {
-        let mut hits = {
-            let search = self.search.read().unwrap_or_else(|e| e.into_inner());
-            search.search_hot_path(query, limit)
-        };
         let trimmed = query.trim();
-        if hits.len() >= limit || trimmed.is_empty() {
-            return hits;
+        if trimmed.is_empty() {
+            let search = self.search.read().unwrap_or_else(|e| e.into_inner());
+            return search.search_hot_path("", limit);
         }
+
+        let hot = {
+            let search = self.search.read().unwrap_or_else(|e| e.into_inner());
+            search.search_hot_path(trimmed, limit.saturating_mul(2))
+        };
 
         // If hot index yielded zero matches on a cold vault whose initial FTS5 sync is still
         // finishing, wait briefly for the initial sync to complete so multi-word body queries
         // get deterministic 100% recall.
-        if hits.is_empty() && !self.db_ready.load(Ordering::Acquire) {
+        if hot.is_empty() && !self.db_ready.load(Ordering::Acquire) {
             let notified = self.db_ready_notify.notified();
             if !self.db_ready.load(Ordering::Acquire) {
                 let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
@@ -646,12 +654,13 @@ impl McpState {
         }
 
         if !self.db_ready.load(Ordering::Acquire) {
-            return hits;
+            return hot.into_iter().take(limit).collect();
         }
 
         let read_db = Arc::clone(&self.read_db);
         let db_path = self.db_path();
         let query_owned = trimmed.to_string();
+        let fts_limit = limit.saturating_mul(2);
         let fts_hits = tokio::task::spawn_blocking(move || {
             let mut guard = read_db.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
@@ -660,43 +669,13 @@ impl McpState {
             let Some(conn) = guard.as_ref() else {
                 return Vec::new();
             };
-            search_fts5(conn, &query_owned, limit).unwrap_or_default()
+            search_fts5(conn, &query_owned, fts_limit).unwrap_or_default()
         })
         .await
         .unwrap_or_default();
 
-        if fts_hits.is_empty() {
-            return hits;
-        }
-
-        let snapshot = self.snapshot();
-        let remaining = limit - hits.len();
-        let mut extra = Vec::with_capacity(remaining);
-        {
-            let seen: HashSet<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-            for (rank, fhit) in fts_hits.iter().enumerate() {
-                if extra.len() >= remaining {
-                    break;
-                }
-                if seen.contains(fhit.id.as_str()) {
-                    continue;
-                }
-                if let Some(doc) = snapshot.get(&fhit.id) {
-                    extra.push(SearchHit {
-                        id: doc.frontmatter.id.clone(),
-                        title: doc.frontmatter.title.clone(),
-                        alias: doc.frontmatter.alias.clone(),
-                        kind: doc.frontmatter.kind,
-                        tags: doc.frontmatter.tags.clone(),
-                        score: 2_000u32.saturating_sub((rank as u32) * 20),
-                        title_highlights: Vec::new(),
-                        matched_fulltext: true,
-                    });
-                }
-            }
-        }
-        hits.extend(extra);
-        hits
+        let search = self.search.read().unwrap_or_else(|e| e.into_inner());
+        search.fuse_rrf_hits(hot, fts_hits, limit)
     }
 
     /// Serialized, TOCTOU-free, non-overwriting `capture_prompt` implementation:
@@ -735,6 +714,7 @@ impl McpState {
                 tags,
                 description: None,
                 variables: Vec::new(),
+                pinned: false,
             },
             body: body.to_string(),
             path: dest.clone(),
@@ -891,9 +871,9 @@ impl ServerHandler for InkantMcpServer {
             .docs
             .iter()
             .map(|doc| {
-                let args: Vec<PromptArgument> = doc
-                    .frontmatter
-                    .variables
+                let specs = resolve_variable_specs(doc)
+                    .unwrap_or_else(|_| doc.frontmatter.variables.clone());
+                let args: Vec<PromptArgument> = specs
                     .iter()
                     .map(|v| {
                         let mut arg = PromptArgument::new(&v.name);
@@ -945,7 +925,8 @@ impl ServerHandler for InkantMcpServer {
             .render_prompt_fast(doc, args)
             .map_err(|e| RmcpError::internal_error(e.to_string(), None))?;
         let description = doc.frontmatter.description.clone();
-        self.state.record_usage_async(&request.name);
+        let chars_saved = rendered.chars().count() as u64;
+        self.state.record_usage_async(&request.name, chars_saved);
 
         let mut res = GetPromptResult::new(vec![PromptMessage::new_text(Role::User, rendered)]);
         if let Some(desc) = description {
@@ -1002,7 +983,8 @@ impl ServerHandler for InkantMcpServer {
                         None,
                     ));
                 }
-                self.state.record_usage_async(id);
+                let chars_saved = doc.body.chars().count() as u64;
+                self.state.record_usage_async(id, chars_saved);
                 let block = ContentBlock::json(serde_json::json!({
                     "id": doc.frontmatter.id,
                     "title": doc.frontmatter.title,
@@ -1561,5 +1543,49 @@ mod tests {
             successes, 1,
             "exactly one concurrent capture_prompt may succeed; all others must be rejected"
         );
+    }
+
+    #[test]
+    fn list_prompts_exposes_implicit_template_variables_without_frontmatter_declaration() {
+        let dir = tempdir().expect("tempdir");
+        inkant_core::write_atomic(
+            &dir.path().join("implicit.md"),
+            "---\nid: implicit-card\ntitle: Implicit Vars\n---\n\nTranslate {{ source_text }} into {{ target_lang }} using {{ clipboard }}.\n",
+        )
+        .unwrap();
+        let docs = load_vault(dir.path()).unwrap();
+        let prompts = list_prompts(&docs);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].arguments, vec!["source_text", "target_lang"]);
+    }
+
+    #[tokio::test]
+    async fn search_hybrid_async_uses_unified_rrf_so_fts_hits_fuse_with_hot_hits() {
+        let dir = tempdir().expect("tempdir");
+        inkant_core::write_atomic(
+            &dir.path().join("fuzzy-only.md"),
+            "---\nid: fuzzy-only\ntitle: a-b-c-d-e-f-g\n---\nUnrelated text\n",
+        )
+        .unwrap();
+        inkant_core::write_atomic(
+            &dir.path().join("exact-both.md"),
+            "---\nid: exact-both\ntitle: Deep Analysis abcd\n---\nDetailed analysis of abcd architecture and abcd internals.\n",
+        )
+        .unwrap();
+
+        let state = McpState::new(dir.path().to_path_buf());
+        // Wait for InitialSync (which cold-loads JIEBA in debug builds) via db_ready_notify
+        if !state.db_ready.load(Ordering::Acquire) {
+            let notified = state.db_ready_notify.notified();
+            if !state.db_ready.load(Ordering::Acquire) {
+                let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+            }
+        }
+        assert!(state.db_ready.load(Ordering::Acquire));
+
+        let hits = state.search_hybrid_async("abcd", 1).await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "exact-both");
+        assert!(hits[0].matched_fulltext);
     }
 }

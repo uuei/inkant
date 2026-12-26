@@ -12,7 +12,7 @@ interface ModalShellProps {
 
 /**
  * Shared accessible modal wrapper providing role="dialog", aria-modal="true",
- * Escape-key dismissal, and backdrop click dismissal.
+ * IME-safe Escape-key dismissal, backdrop click dismissal, and geek hairline panel craft.
  */
 export function ModalShell({
   open,
@@ -48,11 +48,15 @@ export function ModalShell({
           onClose();
         }
       }}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm sm:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3 backdrop-blur-[2px] sm:p-5"
     >
       <div
-        className={panelClassName}
-        style={{ backgroundColor: "var(--ink-surface)", borderColor: "var(--ink-border)" }}
+        className={`ink-modal ${panelClassName}`}
+        style={{
+          backgroundColor: "var(--ink-surface-2)",
+          borderColor: "var(--ink-border)",
+          color: "var(--ink-fg)",
+        }}
       >
         {children}
       </div>

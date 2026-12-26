@@ -110,6 +110,23 @@ pub struct SearchHit {
     pub score: u32,
     pub title_highlights: Vec<Utf16Span>,
     pub matched_fulltext: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub use_count: u64,
+}
+
+/// Optional pre-filter criteria applied during hot-path and hybrid searches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFilter {
+    #[serde(default)]
+    pub kind: Option<AssetKind>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub pinned_only: bool,
+    #[serde(default)]
+    pub frequent_only: bool,
 }
 
 /// Full-text BM25 match row from SQLite FTS5.
@@ -160,6 +177,10 @@ struct HotEntry {
     /// 64-bit bloom mask of all valid adjacent ASCII/pinyin letter transitions in `title`.
     pinyin_bigram_mask: u64,
     has_cjk_title: bool,
+    /// Stored inside alignment padding next to `has_cjk_title` (zero extra memory overhead).
+    pinned: bool,
+    /// 10-bit mask of ASCII digits `'0'..='9'` in `title` for O(1) mixed alphanumeric pre-filtering.
+    digit_mask: u16,
     use_count: u64,
     last_used_at: i64,
 }
@@ -191,14 +212,32 @@ fn ascii_letter_bitmask(s: &str) -> u32 {
 }
 
 #[inline]
-fn first_ascii_letter_bit(s: &str) -> u32 {
+fn ascii_digit_bitmask(s: &str) -> u16 {
+    let mut mask = 0u16;
     for b in s.bytes() {
-        let lower = b.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() {
-            return 1u32 << (lower - b'a');
+        if b.is_ascii_digit() {
+            mask |= 1u16 << (b - b'0');
         }
     }
-    0
+    mask
+}
+
+/// Returns the bitmask of the first ASCII letter of every whitespace-separated token in `s`.
+/// Guarantees zero false negatives because each token's starting letter must appear in either
+/// literal ASCII title letters or the initial pinyin letter of a CJK character in `title`.
+#[inline]
+fn first_ascii_letter_bits_per_token(s: &str) -> u32 {
+    let mut mask = 0u32;
+    for tok in s.split_whitespace() {
+        for b in tok.bytes() {
+            let lower = b.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() {
+                mask |= 1u32 << (lower - b'a');
+                break;
+            }
+        }
+    }
+    mask
 }
 
 #[inline]
@@ -275,6 +314,7 @@ fn build_hot_entry(doc: &PromptDoc, use_count: u64, last_used_at: i64) -> HotEnt
     let title_utf32 = Utf32String::from(doc.frontmatter.title.as_str());
 
     let literal_ascii_mask = ascii_letter_bitmask(&doc.frontmatter.title);
+    let digit_mask = ascii_digit_bitmask(&doc.frontmatter.title);
     let mut all_mask = literal_ascii_mask;
     let mut first_mask = literal_ascii_mask;
     let mut pinyin_bigram_mask = 0u64;
@@ -319,6 +359,8 @@ fn build_hot_entry(doc: &PromptDoc, use_count: u64, last_used_at: i64) -> HotEnt
         first_letter_mask: first_mask,
         pinyin_bigram_mask,
         has_cjk_title: has_cjk,
+        pinned: doc.frontmatter.pinned,
+        digit_mask,
         use_count,
         last_used_at,
     }
@@ -345,7 +387,27 @@ struct TokenizedDoc {
 
 fn tokenize_doc(doc_idx: usize, doc: &PromptDoc) -> TokenizedDoc {
     let title_tok = tokenize_for_fts5_with_bigrams(&doc.frontmatter.title);
-    let body_tok = tokenize_for_fts5_fast(&doc.body);
+    let body_raw_tok = tokenize_for_fts5_fast(&doc.body);
+    // Also index frontmatter `description` into `body_tokens` so description queries hit FTS5 (#41 Med#8).
+    let body_tok = match doc
+        .frontmatter
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(desc) => {
+            let desc_tok = tokenize_for_fts5_with_bigrams(desc);
+            if desc_tok.is_empty() {
+                body_raw_tok
+            } else if body_raw_tok.is_empty() {
+                desc_tok
+            } else {
+                format!("{desc_tok} {body_raw_tok}")
+            }
+        }
+        None => body_raw_tok,
+    };
     let tags_joined = doc.frontmatter.tags.join(" ");
     let tags_tok = tokenize_for_fts5_with_bigrams(&tags_joined);
     let chars = doc.frontmatter.title.chars().count() + doc.body.chars().count();
@@ -415,8 +477,8 @@ impl SearchEngine {
     }
 
     /// Rebuilds both the SQLite FTS5 shadow index (parallel `jieba-rs` tokenization +
-    /// single SQLite WAL transaction with `INSERT OR REPLACE` & `id` deduplication)
-    /// and the in-memory hot index.
+    /// single `BEGIN IMMEDIATE` WAL transaction with `INSERT OR REPLACE` & `id` deduplication)
+    /// and the in-memory hot index while preserving `use_count`, `last_used_at`, and `chars_saved`.
     pub fn rebuild_index(
         &mut self,
         conn: &mut Connection,
@@ -424,30 +486,32 @@ impl SearchEngine {
     ) -> Result<IndexStats, SearchError> {
         let unique = dedup_docs_by_id(docs);
 
-        let mut usage_map: HashMap<String, (u64, i64)> = HashMap::new();
+        let mut usage_map: HashMap<String, (u64, i64, u64)> = HashMap::new();
         {
-            let mut stmt = conn.prepare("SELECT id, use_count, last_used_at FROM assets")?;
+            let mut stmt =
+                conn.prepare("SELECT id, use_count, last_used_at, chars_saved FROM assets")?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?.max(0) as u64,
                 ))
             })?;
             for row in rows.flatten() {
-                usage_map.insert(row.0, (row.1, row.2));
+                usage_map.insert(row.0, (row.1, row.2, row.3));
             }
         }
 
         let tokenized = tokenize_batch(&unique);
 
         let mut total_chars = 0usize;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch("DELETE FROM assets; DELETE FROM assets_fts;")?;
         {
             let mut insert_asset = tx.prepare_cached(
-                "INSERT OR REPLACE INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT OR REPLACE INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at, pinned, chars_saved)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             let mut insert_fts = tx.prepare_cached(
                 "INSERT INTO assets_fts (id, title_tokens, body_tokens, tags_tokens)
@@ -464,10 +528,10 @@ impl SearchEngine {
             {
                 total_chars += chars;
                 let doc = unique[doc_idx];
-                let (use_count, last_used_at) = usage_map
+                let (use_count, last_used_at, chars_saved) = usage_map
                     .get(&doc.frontmatter.id)
                     .copied()
-                    .unwrap_or((0, 0));
+                    .unwrap_or((0, 0, 0));
                 let tags_joined = doc.frontmatter.tags.join(",");
                 insert_asset.execute(params![
                     doc.frontmatter.id,
@@ -479,6 +543,8 @@ impl SearchEngine {
                     doc.content_hash,
                     use_count as i64,
                     last_used_at,
+                    if doc.frontmatter.pinned { 1i64 } else { 0i64 },
+                    chars_saved as i64,
                 ])?;
                 insert_fts.execute(params![doc.frontmatter.id, title_tok, body_tok, tags_tok,])?;
             }
@@ -488,10 +554,10 @@ impl SearchEngine {
         let mut entries = Vec::with_capacity(unique.len());
         let mut by_id = HashMap::with_capacity(unique.len());
         for (idx, doc) in unique.iter().enumerate() {
-            let (uc, lu) = usage_map
+            let (uc, lu, _) = usage_map
                 .get(&doc.frontmatter.id)
                 .copied()
-                .unwrap_or((0, 0));
+                .unwrap_or((0, 0, 0));
             by_id.insert(doc.frontmatter.id.clone(), idx);
             entries.push(build_hot_entry(doc, uc, lu));
         }
@@ -506,7 +572,7 @@ impl SearchEngine {
 
     /// Incrementally synchronizes SQLite (`assets` + `assets_fts`) and the in-memory hot index
     /// using `content_hash` diffing: unchanged documents incur ZERO `jieba-rs` tokenization and
-    /// ZERO SQLite writes.
+    /// ZERO SQLite writes. Uses `BEGIN IMMEDIATE` to eliminate cross-process `SQLITE_BUSY` (#41 High#7).
     pub fn sync_index(
         &mut self,
         conn: &mut Connection,
@@ -514,20 +580,23 @@ impl SearchEngine {
     ) -> Result<IndexStats, SearchError> {
         let unique = dedup_docs_by_id(docs);
 
-        let mut db_state: HashMap<String, (String, u64, i64)> = HashMap::new();
+        let mut db_state: HashMap<String, (String, u64, i64, bool, u64)> = HashMap::new();
         {
-            let mut stmt =
-                conn.prepare("SELECT id, content_hash, use_count, last_used_at FROM assets")?;
+            let mut stmt = conn.prepare(
+                "SELECT id, content_hash, use_count, last_used_at, pinned, chars_saved FROM assets",
+            )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)? as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)? != 0,
+                    row.get::<_, i64>(5)?.max(0) as u64,
                 ))
             })?;
             for row in rows.flatten() {
-                db_state.insert(row.0, (row.1, row.2, row.3));
+                db_state.insert(row.0, (row.1, row.2, row.3, row.4, row.5));
             }
         }
 
@@ -544,7 +613,9 @@ impl SearchEngine {
             .filter(|doc| {
                 db_state
                     .get(&doc.frontmatter.id)
-                    .is_none_or(|(hash, _, _)| hash != &doc.content_hash)
+                    .is_none_or(|(hash, _, _, pinned, _)| {
+                        hash != &doc.content_hash || *pinned != doc.frontmatter.pinned
+                    })
             })
             .collect();
 
@@ -552,13 +623,13 @@ impl SearchEngine {
         let mut total_chars = 0usize;
 
         if !deleted_ids.is_empty() || !tokenized.is_empty() {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             {
                 let mut del_asset = tx.prepare_cached("DELETE FROM assets WHERE id = ?1")?;
                 let mut del_fts = tx.prepare_cached("DELETE FROM assets_fts WHERE id = ?1")?;
                 let mut upsert_asset = tx.prepare_cached(
-                    "INSERT OR REPLACE INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT OR REPLACE INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at, pinned, chars_saved)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 )?;
                 let mut insert_fts = tx.prepare_cached(
                     "INSERT INTO assets_fts (id, title_tokens, body_tokens, tags_tokens)
@@ -580,10 +651,10 @@ impl SearchEngine {
                 {
                     total_chars += chars;
                     let doc = changed_docs[doc_idx];
-                    let (use_count, last_used_at) = db_state
+                    let (use_count, last_used_at, chars_saved) = db_state
                         .get(&doc.frontmatter.id)
-                        .map(|(_, uc, lu)| (*uc, *lu))
-                        .unwrap_or((0, 0));
+                        .map(|(_, uc, lu, _, cs)| (*uc, *lu, *cs))
+                        .unwrap_or((0, 0, 0));
                     let tags_joined = doc.frontmatter.tags.join(",");
                     del_fts.execute(params![doc.frontmatter.id])?;
                     upsert_asset.execute(params![
@@ -596,6 +667,8 @@ impl SearchEngine {
                         doc.content_hash,
                         use_count as i64,
                         last_used_at,
+                        if doc.frontmatter.pinned { 1i64 } else { 0i64 },
+                        chars_saved as i64,
                     ])?;
                     insert_fts.execute(params![
                         doc.frontmatter.id,
@@ -618,11 +691,14 @@ impl SearchEngine {
         for (idx, doc) in unique.iter().enumerate() {
             let (db_uc, db_lu) = db_state
                 .get(&doc.frontmatter.id)
-                .map(|(_, uc, lu)| (*uc, *lu))
+                .map(|(_, uc, lu, _, _)| (*uc, *lu))
                 .unwrap_or((0, 0));
 
             let entry = match old_entries.remove(&doc.frontmatter.id) {
-                Some(mut existing) if existing.content_hash == doc.content_hash => {
+                Some(mut existing)
+                    if existing.content_hash == doc.content_hash
+                        && existing.pinned == doc.frontmatter.pinned =>
+                {
                     existing.use_count = existing.use_count.max(db_uc);
                     existing.last_used_at = existing.last_used_at.max(db_lu);
                     existing
@@ -651,28 +727,40 @@ impl SearchEngine {
         let _ = &*JIEBA;
         let tok = tokenize_doc(0, doc);
 
-        let (use_count, last_used_at): (u64, i64) = conn
+        let (use_count, last_used_at, chars_saved): (u64, i64, u64) = conn
             .query_row(
-                "SELECT use_count, last_used_at FROM assets WHERE id = ?1",
+                "SELECT use_count, last_used_at, chars_saved FROM assets WHERE id = ?1",
                 params![doc.frontmatter.id],
-                |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u64,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                },
             )
             .unwrap_or_else(|_| {
                 self.by_id
                     .get(&doc.frontmatter.id)
-                    .map(|&idx| (self.entries[idx].use_count, self.entries[idx].last_used_at))
-                    .unwrap_or((0, 0))
+                    .map(|&idx| {
+                        (
+                            self.entries[idx].use_count,
+                            self.entries[idx].last_used_at,
+                            0,
+                        )
+                    })
+                    .unwrap_or((0, 0, 0))
             });
 
         let tags_joined = doc.frontmatter.tags.join(",");
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM assets_fts WHERE id = ?1",
             params![doc.frontmatter.id],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR REPLACE INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at, pinned, chars_saved)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 doc.frontmatter.id,
                 doc.frontmatter.title,
@@ -683,6 +771,8 @@ impl SearchEngine {
                 doc.content_hash,
                 use_count as i64,
                 last_used_at,
+                if doc.frontmatter.pinned { 1i64 } else { 0i64 },
+                chars_saved as i64,
             ],
         )?;
         tx.execute(
@@ -710,7 +800,7 @@ impl SearchEngine {
 
     /// Removes a single document from both SQLite (`assets` + `assets_fts`) and the in-memory index.
     pub fn remove_doc(&mut self, conn: &mut Connection, id: &str) -> Result<bool, SearchError> {
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let deleted = tx.execute("DELETE FROM assets WHERE id = ?1", params![id])?;
         tx.execute("DELETE FROM assets_fts WHERE id = ?1", params![id])?;
         tx.commit()?;
@@ -741,11 +831,31 @@ impl SearchEngine {
         }
     }
 
-    /// Sub-millisecond two-phase hot-path search:
-    /// Phase 1: score `(u32, usize, match_kind)` with O(1) bitmask rejection & zero String cloning.
-    /// Phase 2: materialize merged UTF-16 highlight spans and `SearchHit` ONLY for top `limit` winners.
+    /// Sub-millisecond two-phase hot-path search (unfiltered convenience wrapper).
     pub fn search_hot_path(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        self.search_hot_path_filtered(query, limit, &SearchFilter::default())
+    }
+
+    /// Sub-millisecond two-phase hot-path search with pre-filtering (`kind`, `tag`, `pinned_only`, `frequent_only`):
+    /// - Phase 1: pre-filter + score `(u32, usize, match_kind)` with O(1) bitmask rejection & zero String cloning.
+    /// - Phase 2: materialize merged UTF-16 highlight spans and `SearchHit` ONLY for top `limit` winners.
+    pub fn search_hot_path_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        filter: &SearchFilter,
+    ) -> Vec<SearchHit> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let trimmed = query.trim();
+        let tag_filter_lower = filter
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let tag_filter_ref = tag_filter_lower.as_deref();
         let now_ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
@@ -756,7 +866,15 @@ impl SearchEngine {
                 .entries
                 .iter()
                 .enumerate()
-                .map(|(idx, e)| (1 + frecency_bonus(e.use_count, e.last_used_at, now_ts), idx))
+                .filter(|(_, e)| matches_filter(e, filter, tag_filter_ref))
+                .map(|(idx, e)| {
+                    let pin_boost: u32 = if e.pinned { 100_000 } else { 0 };
+                    (
+                        1u32.saturating_add(frecency_bonus(e.use_count, e.last_used_at, now_ts))
+                            .saturating_add(pin_boost),
+                        idx,
+                    )
+                })
                 .collect();
             if ranked.len() > limit {
                 ranked.select_nth_unstable_by(limit, |a, b| {
@@ -782,6 +900,8 @@ impl SearchEngine {
                         score,
                         title_highlights: Vec::new(),
                         matched_fulltext: false,
+                        pinned: e.pinned,
+                        use_count: e.use_count,
                     }
                 })
                 .collect();
@@ -789,13 +909,14 @@ impl SearchEngine {
 
         let query_lower = trimmed.to_lowercase();
         let query_ascii_mask = ascii_letter_bitmask(&query_lower);
-        let first_query_bit = first_ascii_letter_bit(&query_lower);
+        let query_digit_mask = ascii_digit_bitmask(&query_lower);
+        let first_query_bits = first_ascii_letter_bits_per_token(&query_lower);
         let query_must_be_initial =
-            (query_ascii_mask & INITIAL_ONLY_CONSONANTS_MASK) | first_query_bit;
+            (query_ascii_mask & INITIAL_ONLY_CONSONANTS_MASK) | first_query_bits;
         let query_bigram_mask = ascii_bigram_mask(&query_lower);
-        let is_ascii_alpha =
-            !query_lower.is_empty() && query_lower.bytes().all(|b| b.is_ascii_alphabetic());
-        let pinyin_matcher = if is_ascii_alpha {
+
+        let has_ascii_alpha = query_ascii_mask != 0;
+        let pinyin_matcher = if has_ascii_alpha && query_lower.is_ascii() {
             Some(
                 PinyinMatcher::builder(query_lower.as_str())
                     .pinyin_data(&PINYIN_DATA)
@@ -804,15 +925,46 @@ impl SearchEngine {
         } else {
             None
         };
+
+        // Multi-token mixed pinyin support (e.g. `"rust yibu"`, `"30 sd"`, `"rust 异步"`).
+        let raw_tokens: Vec<&str> = if query_lower.contains(char::is_whitespace) {
+            query_lower.split_whitespace().take(8).collect()
+        } else {
+            Vec::new()
+        };
+        let multi_matchers: Vec<(&str, Option<PinyinMatcher<'_>>)> = if raw_tokens.len() >= 2 {
+            raw_tokens
+                .into_iter()
+                .map(|tok| {
+                    let pm = if tok.is_ascii() && tok.bytes().any(|b| b.is_ascii_alphabetic()) {
+                        Some(
+                            PinyinMatcher::builder(tok)
+                                .pinyin_data(&PINYIN_DATA)
+                                .build(),
+                        )
+                    } else {
+                        None
+                    };
+                    (tok, pm)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let pattern = Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart);
 
         // Phase 1: fast candidate scoring with zero per-doc String clones or highlight vectors.
-        // match_kind: 0 = alias/tag, 1 = pinyin, 2 = nucleo
+        // match_kind: 0 = alias/tag, 1 = contiguous pinyin, 2 = nucleo, 3 = multi-token pinyin/mixed
         let mut candidates: Vec<(u32, usize, u8)> = Vec::with_capacity(64);
 
         NUCLEO_MATCHER.with(|cell| {
             let mut nucleo = cell.borrow_mut();
             for (idx, entry) in self.entries.iter().enumerate() {
+                if !matches_filter(entry, filter, tag_filter_ref) {
+                    continue;
+                }
+
                 let mut best_score: u32 = 0;
                 let mut match_kind: u8 = 0;
 
@@ -824,24 +976,32 @@ impl SearchEngine {
                     }
                 }
 
-                // O(1) 3-mask pinyin pre-filter: adjacent transition bigrams, initial-only
-                // Mandarin consonants, and full letter set (zero false negatives for both
-                // initials and full pinyin).
+                // O(1) 4-mask pinyin/mixed pre-filter: digits, adjacent transition bigrams,
+                // initial-only Mandarin consonants, and full letter set (zero false negatives).
                 if best_score < 5_000
                     && entry.has_cjk_title
+                    && (entry.digit_mask & query_digit_mask) == query_digit_mask
                     && (entry.pinyin_bigram_mask & query_bigram_mask) == query_bigram_mask
                     && (entry.first_letter_mask & query_must_be_initial) == query_must_be_initial
                     && (entry.ascii_title_mask & query_ascii_mask) == query_ascii_mask
-                    && let Some(pm) = &pinyin_matcher
-                    && pm.is_match(entry.title.as_str())
                 {
-                    best_score = 5_000;
-                    match_kind = 1;
+                    if let Some(pm) = &pinyin_matcher
+                        && pm.is_match(entry.title.as_str())
+                    {
+                        best_score = 5_000;
+                        match_kind = 1;
+                    } else if !multi_matchers.is_empty()
+                        && matches_all_mixed_tokens(&entry.title, &multi_matchers)
+                    {
+                        best_score = 4_800;
+                        match_kind = 3;
+                    }
                 }
 
                 // `nucleo` matches literal characters in `title`, so skip immediately when any
-                // ASCII letter of the query is absent from `literal_ascii_mask`.
-                if best_score < 5_000
+                // ASCII letter or digit of the query is absent from `literal_ascii_mask`/`digit_mask`.
+                if best_score < 4_800
+                    && (entry.digit_mask & query_digit_mask) == query_digit_mask
                     && (entry.literal_ascii_mask & query_ascii_mask) == query_ascii_mask
                 {
                     let haystack = entry.title_utf32.slice(..);
@@ -862,11 +1022,10 @@ impl SearchEngine {
                 }
 
                 if best_score > 0 {
-                    let final_score = best_score.saturating_add(frecency_bonus(
-                        entry.use_count,
-                        entry.last_used_at,
-                        now_ts,
-                    ));
+                    let pin_bonus: u32 = if entry.pinned { 150 } else { 0 };
+                    let final_score = best_score
+                        .saturating_add(frecency_bonus(entry.use_count, entry.last_used_at, now_ts))
+                        .saturating_add(pin_bonus);
                     candidates.push((final_score, idx, match_kind));
                 }
             }
@@ -907,6 +1066,8 @@ impl SearchEngine {
                     {
                         highlights = char_indices_to_utf16_spans(&entry.title, &mut indices);
                     }
+                } else if match_kind == 3 {
+                    highlights = collect_mixed_token_highlights(&entry.title, &multi_matchers);
                 }
                 results.push(SearchHit {
                     id: entry.id.clone(),
@@ -917,6 +1078,8 @@ impl SearchEngine {
                     score,
                     title_highlights: highlights,
                     matched_fulltext: false,
+                    pinned: entry.pinned,
+                    use_count: entry.use_count,
                 });
             }
         });
@@ -924,20 +1087,35 @@ impl SearchEngine {
         results
     }
 
-    /// Hybrid RRF search merging in-memory hot-path (alias/pinyin/fuzzy) with SQLite FTS5 BM25.
-    pub fn search_hybrid(
+    /// Fuses pre-computed hot-path hits and SQLite FTS5 BM25 hits using unified
+    /// Reciprocal Rank Fusion (RRF), shared by Desktop, CLI, and MCP (#41 Opt#5).
+    pub fn fuse_rrf_hits(
         &self,
-        conn: &Connection,
-        query: &str,
+        hot: Vec<SearchHit>,
+        fts: Vec<FtsHit>,
         limit: usize,
-    ) -> Result<Vec<SearchHit>, SearchError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(self.search_hot_path("", limit));
-        }
+    ) -> Vec<SearchHit> {
+        self.fuse_rrf_hits_filtered(hot, fts, limit, &SearchFilter::default())
+    }
 
-        let hot = self.search_hot_path(trimmed, limit * 2);
-        let fts = search_fts5(conn, trimmed, limit * 2)?;
+    /// Filtered variant of [`SearchEngine::fuse_rrf_hits`] ensuring FTS5 hits also obey [`SearchFilter`].
+    pub fn fuse_rrf_hits_filtered(
+        &self,
+        hot: Vec<SearchHit>,
+        fts: Vec<FtsHit>,
+        limit: usize,
+        filter: &SearchFilter,
+    ) -> Vec<SearchHit> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let tag_filter_lower = filter
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let tag_filter_ref = tag_filter_lower.as_deref();
 
         const K: f64 = 60.0;
         // Aggregate by `usize` index into `self.entries` to avoid redundant String clones.
@@ -945,7 +1123,9 @@ impl SearchEngine {
             HashMap::with_capacity(hot.len() + fts.len());
 
         for (rank, hit) in hot.into_iter().enumerate() {
-            if let Some(&idx) = self.by_id.get(&hit.id) {
+            if let Some(&idx) = self.by_id.get(&hit.id)
+                && matches_filter(&self.entries[idx], filter, tag_filter_ref)
+            {
                 let weight = if hit.score >= 10_000 { 5.0 } else { 1.4 };
                 let rrf = weight / (K + (rank + 1) as f64);
                 by_entry.insert(idx, (rrf, hit));
@@ -954,12 +1134,15 @@ impl SearchEngine {
 
         for (rank, fhit) in fts.into_iter().enumerate() {
             if let Some(&idx) = self.by_id.get(&fhit.id) {
+                let entry = &self.entries[idx];
+                if !matches_filter(entry, filter, tag_filter_ref) {
+                    continue;
+                }
                 let add = 1.0 / (K + (rank + 1) as f64);
                 if let Some((rrf, existing)) = by_entry.get_mut(&idx) {
                     *rrf += add;
                     existing.matched_fulltext = true;
                 } else {
-                    let entry = &self.entries[idx];
                     by_entry.insert(
                         idx,
                         (
@@ -973,6 +1156,8 @@ impl SearchEngine {
                                 score: 0,
                                 title_highlights: Vec::new(),
                                 matched_fulltext: true,
+                                pinned: entry.pinned,
+                                use_count: entry.use_count,
                             },
                         ),
                     );
@@ -990,8 +1175,133 @@ impl SearchEngine {
 
         merged.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
         merged.truncate(limit);
-        Ok(merged.into_iter().map(|(_, h)| h).collect())
+        merged.into_iter().map(|(_, h)| h).collect()
     }
+
+    /// Hybrid RRF search merging in-memory hot-path (alias/pinyin/fuzzy) with SQLite FTS5 BM25.
+    pub fn search_hybrid(
+        &self,
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        self.search_hybrid_filtered(conn, query, limit, &SearchFilter::default())
+    }
+
+    /// Filtered hybrid RRF search applying [`SearchFilter`] across both hot-path and FTS5 hits.
+    pub fn search_hybrid_filtered(
+        &self,
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+        filter: &SearchFilter,
+    ) -> Result<Vec<SearchHit>, SearchError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(self.search_hot_path_filtered("", limit, filter));
+        }
+
+        let hot = self.search_hot_path_filtered(trimmed, limit.saturating_mul(2), filter);
+        let fts_limit = if filter.kind.is_some()
+            || filter.tag.is_some()
+            || filter.pinned_only
+            || filter.frequent_only
+        {
+            limit.saturating_mul(4)
+        } else {
+            limit.saturating_mul(2)
+        };
+        let fts = search_fts5(conn, trimmed, fts_limit)?;
+        Ok(self.fuse_rrf_hits_filtered(hot, fts, limit, filter))
+    }
+}
+
+#[inline]
+fn matches_filter(entry: &HotEntry, filter: &SearchFilter, tag_lower: Option<&str>) -> bool {
+    if filter.pinned_only && !entry.pinned {
+        return false;
+    }
+    if filter.frequent_only && entry.use_count == 0 {
+        return false;
+    }
+    if let Some(kind) = filter.kind
+        && entry.kind != kind
+    {
+        return false;
+    }
+    if let Some(tag_l) = tag_lower
+        && !entry
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(tag_l) || t.to_lowercase() == tag_l)
+    {
+        return false;
+    }
+    true
+}
+
+fn matches_all_mixed_tokens(title: &str, tokens: &[(&str, Option<PinyinMatcher<'_>>)]) -> bool {
+    let mut title_lower: Option<String> = None;
+    for (tok, pm_opt) in tokens {
+        if let Some(pm) = pm_opt {
+            if !pm.is_match(title) {
+                return false;
+            }
+        } else if tok.bytes().all(|b| !b.is_ascii_alphabetic()) {
+            if !title.contains(*tok) {
+                return false;
+            }
+        } else {
+            let lower = title_lower.get_or_insert_with(|| title.to_lowercase());
+            if !lower.contains(*tok) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_mixed_token_highlights(
+    title: &str,
+    tokens: &[(&str, Option<PinyinMatcher<'_>>)],
+) -> Vec<Utf16Span> {
+    let mut raw_spans: Vec<Utf16Span> = Vec::with_capacity(tokens.len());
+    let mut title_lower: Option<String> = None;
+    for (tok, pm_opt) in tokens {
+        if let Some(pm) = pm_opt {
+            if let Some(m) = pm.find(title)
+                && let Some(span) = utf8_byte_range_to_utf16(title, m.start(), m.end())
+            {
+                raw_spans.push(span);
+            }
+        } else if let Some(pos) = title.find(*tok) {
+            if let Some(span) = utf8_byte_range_to_utf16(title, pos, pos + tok.len()) {
+                raw_spans.push(span);
+            }
+        } else {
+            let lower = title_lower.get_or_insert_with(|| title.to_lowercase());
+            if let Some(pos) = lower.find(*tok)
+                && let Some(span) = utf8_byte_range_to_utf16(lower, pos, pos + tok.len())
+            {
+                raw_spans.push(span);
+            }
+        }
+    }
+
+    raw_spans.sort_by_key(|s| (s.start, s.end));
+    let mut merged: Vec<Utf16Span> = Vec::with_capacity(raw_spans.len());
+    for span in raw_spans {
+        if let Some(last) = merged.last_mut()
+            && span.start <= last.end
+        {
+            if span.end > last.end {
+                last.end = span.end;
+            }
+        } else {
+            merged.push(span);
+        }
+    }
+    merged
 }
 
 fn frecency_bonus(use_count: u64, last_used_at: i64, now_ts: i64) -> u32 {
@@ -1146,6 +1456,8 @@ pub fn search_hot_path(docs: &[PromptDoc], query: &str, limit: usize) -> Vec<Sea
 }
 
 /// High-throughput Chinese + English tokenizer (`jieba-rs` trie mode, no HMM overhead).
+/// Strips pure punctuation (ASCII and full-width CJK `，。！？（）「」`) and pure symbol/Emoji
+/// tokens so SQLite FTS5 `unicode61` never receives zero-token phrases (#41 High#5).
 pub fn tokenize_for_fts5_fast(text: &str) -> String {
     let words = JIEBA.cut(text, false);
     let mut out = String::with_capacity(text.len() + text.len() / 3);
@@ -1154,7 +1466,7 @@ pub fn tokenize_for_fts5_fast(text: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.chars().all(|c| c.is_ascii_punctuation()) {
+        if !trimmed.chars().any(|c| c.is_alphanumeric()) {
             continue;
         }
         if !out.is_empty() {
@@ -1197,7 +1509,9 @@ fn is_cjk(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inkant_core::{AssetFrontmatter, AssetKind, open_shadow_cache};
+    use inkant_core::{
+        AssetFrontmatter, AssetKind, open_shadow_cache, record_asset_usage_with_chars,
+    };
     use std::path::PathBuf;
     use tempfile::tempdir;
 
@@ -1211,6 +1525,7 @@ mod tests {
                 tags: vec!["编程".into(), "Rust".into()],
                 description: None,
                 variables: vec![],
+                pinned: false,
             },
             body: body.to_string(),
             path: PathBuf::from(format!("{id}.md")),
@@ -1257,7 +1572,7 @@ mod tests {
                 "code-review",
                 "深度代码审查",
                 Some("cr"),
-                "排查并发死锁、零拷贝和内存泄漏风险。",
+                "排查并发死锁、零拷贝和内存泄漏风险。高危缺陷（Blocker），禁止空话。",
             ),
             // Duplicate ID in input must NOT fail PRIMARY KEY constraint!
             sample_doc("code-review", "重复副本", None, "duplicate body"),
@@ -1276,6 +1591,16 @@ mod tests {
         // Title match must outrank body-only match under fixed bm25(0.0, 10.0, 2.0, 5.0)
         let fts_rank = search_fts5(&conn, "代码审查", 10).expect("fts rank");
         assert_eq!(fts_rank[0].id, "code-review");
+
+        // Full-width CJK punctuation & Emoji queries must NOT return 0 hits (#41 High#5)
+        for q in ["高危缺陷（Blocker）", "禁止空话。", "🚀内存泄漏！？"] {
+            let hits = search_fts5(&conn, q, 10).expect("fts punct query");
+            assert_eq!(
+                hits.first().map(|h| h.id.as_str()),
+                Some("code-review"),
+                "expected FTS5 hit for `{q}`"
+            );
+        }
 
         // build_safe_fts5_query only adds `*` to the final token
         let fts_q = build_safe_fts5_query("SQLite WAL");
@@ -1328,5 +1653,131 @@ mod tests {
             .search_hybrid(&conn, r#""unclosed (OR NOT) * --"#, 10)
             .expect("safe fts");
         assert!(weird.is_empty() || !weird.is_empty());
+    }
+
+    #[test]
+    fn mixed_pinyin_description_fts_filters_pinning_and_chars_saved_preservation() {
+        let dir = tempdir().expect("tempdir");
+        let mut conn = open_shadow_cache(&dir.path().join("cache.db")).expect("cache");
+
+        let mut d1 = sample_doc(
+            "rust-async",
+            "Rust 深度异步审计",
+            Some("ra"),
+            "检查 tokio 任务泄漏",
+        );
+        d1.frontmatter.kind = AssetKind::Skill;
+        d1.frontmatter.tags = vec!["Rust".into(), "异步".into()];
+        d1.frontmatter.description = Some("专查无界队列与持锁跨 await 隐患".into());
+        d1.frontmatter.pinned = true;
+
+        let mut d2 = sample_doc(
+            "quick-read",
+            "30 秒速读网页长文",
+            Some("qr"),
+            "提炼核心观点",
+        );
+        d2.frontmatter.kind = AssetKind::Prompt;
+        d2.frontmatter.tags = vec!["阅读".into()];
+
+        let mut d3 = sample_doc("exact-alias", "普通文档", Some("ra2"), "普通内容");
+        d3.frontmatter.alias = Some("rust".into());
+
+        let docs = vec![d1.clone(), d2.clone(), d3.clone()];
+        let mut engine = SearchEngine::default();
+        engine.rebuild_index(&mut conn, &docs).expect("rebuild");
+
+        // Record usage + chars_saved and verify sync_index & upsert_doc preserve chars_saved!
+        record_asset_usage_with_chars(&conn, "quick-read", 1234).unwrap();
+        engine.record_local_use("quick-read");
+
+        let mut d2_modified = d2.clone();
+        d2_modified.body = "提炼核心观点与反直觉结论".into();
+        d2_modified.content_hash = blake3::hash(d2_modified.body.as_bytes())
+            .to_hex()
+            .to_string();
+        engine.upsert_doc(&mut conn, &d2_modified).expect("upsert");
+
+        let preserved_chars: i64 = conn
+            .query_row(
+                "SELECT chars_saved FROM assets WHERE id = 'quick-read'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_chars, 1234);
+
+        // Mixed pinyin queries (`rust yibu`, `30 sd`) must recall accurately (#41 Med#8)
+        let mixed_rust = engine.search_hot_path("rust yibu", 10);
+        assert_eq!(
+            mixed_rust.first().map(|h| h.id.as_str()),
+            Some("rust-async")
+        );
+        assert!(!mixed_rust[0].title_highlights.is_empty());
+
+        let mixed_num = engine.search_hot_path("30 sd", 10);
+        assert_eq!(mixed_num.first().map(|h| h.id.as_str()), Some("quick-read"));
+        assert!(!mixed_num[0].title_highlights.is_empty());
+
+        // Description field is indexed in FTS5 (#41 Med#8)
+        let desc_hits = engine.search_hybrid(&conn, "持锁跨", 10).expect("desc fts");
+        assert_eq!(desc_hits.first().map(|h| h.id.as_str()), Some("rust-async"));
+
+        // Empty query puts pinned items first (+100_000), ahead of frequently used non-pinned items
+        let empty_hits = engine.search_hot_path("", 10);
+        assert_eq!(empty_hits[0].id, "rust-async");
+        assert!(empty_hits[0].pinned);
+
+        // Non-empty query: exact alias (`rust` on `exact-alias`) STILL outranks pinned `rust-async`!
+        let exact_hits = engine.search_hot_path("rust", 10);
+        assert_eq!(exact_hits[0].id, "exact-alias");
+
+        // SearchFilter: pinned_only, frequent_only, kind, tag
+        let pinned_only = engine.search_hot_path_filtered(
+            "",
+            10,
+            &SearchFilter {
+                pinned_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(pinned_only.len(), 1);
+        assert_eq!(pinned_only[0].id, "rust-async");
+
+        let freq_only = engine.search_hot_path_filtered(
+            "",
+            10,
+            &SearchFilter {
+                frequent_only: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(freq_only.len(), 1);
+        assert_eq!(freq_only[0].id, "quick-read");
+        assert_eq!(freq_only[0].use_count, 1);
+
+        let skill_only = engine
+            .search_hybrid_filtered(
+                &conn,
+                "提炼核心观点",
+                10,
+                &SearchFilter {
+                    kind: Some(AssetKind::Skill),
+                    ..Default::default()
+                },
+            )
+            .expect("filtered hybrid");
+        assert!(skill_only.is_empty());
+
+        let tag_only = engine.search_hot_path_filtered(
+            "",
+            10,
+            &SearchFilter {
+                tag: Some("阅读".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(tag_only.len(), 1);
+        assert_eq!(tag_only[0].id, "quick-read");
     }
 }

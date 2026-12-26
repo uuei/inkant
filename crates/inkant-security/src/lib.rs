@@ -171,6 +171,21 @@ static PATTERNS: LazyLock<Vec<(SensitiveKind, Regex)>> = LazyLock::new(|| {
         .collect()
 });
 
+/// Rejects false-positive numeric/IP matches embedded inside version strings, OIDs, or
+/// decimal literals (e.g. `10.0.0.1.99`, `v1.10.2.3.4`, `0.13800138000`, `13800138000.5`)
+/// while preserving legitimate sentence-ending punctuation (e.g. `host is 10.0.0.1.`).
+#[inline]
+fn is_valid_numeric_boundary(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    if start > 0 && bytes[start - 1] == b'.' {
+        return false;
+    }
+    if end + 1 < bytes.len() && bytes[end] == b'.' && bytes[end + 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    true
+}
+
 /// Scans text locally in microseconds using a single-pass `RegexSet` prefilter and returns
 /// redacted previews plus both UTF-8 byte and UTF-16 code-unit offsets.
 pub fn scan_sensitive_data(text: &str) -> Vec<SensitiveFinding> {
@@ -185,7 +200,16 @@ pub fn scan_sensitive_data(text: &str) -> Vec<SensitiveFinding> {
     let mut findings = Vec::new();
     for rule_idx in set_matches.into_iter() {
         let (kind, ref re) = PATTERNS[rule_idx];
+        let needs_dot_guard = matches!(
+            kind,
+            SensitiveKind::PrivateIpv4
+                | SensitiveKind::ChineseMobile
+                | SensitiveKind::ChineseIdCard
+        );
         for m in re.find_iter(text) {
+            if needs_dot_guard && !is_valid_numeric_boundary(text, m.start(), m.end()) {
+                continue;
+            }
             findings.push(SensitiveFinding {
                 kind,
                 preview: mask_preview(kind, m.as_str()),
@@ -402,6 +426,24 @@ mod tests {
         assert!(!redacted_redis.contains("s3cr3tPass!"));
         assert!(!redacted_redis.contains("tok99"));
         assert!(redacted_redis.contains("[REDACTED:DatabaseUrl]"));
+    }
+
+    #[test]
+    fn rejects_version_oid_and_decimal_false_positives_for_ipv4_and_mobile() {
+        let benign = "oid=10.0.0.1.99 release=v1.10.2.3.4 ratio=0.13800138000 float=13800138000.5 tag=192.168.1.1.rc1";
+        let hits = scan_sensitive_data(benign);
+        assert!(
+            hits.is_empty(),
+            "expected zero false positives for versions/decimals, got {hits:?}"
+        );
+        assert_eq!(redact_sensitive_data(benign), benign);
+
+        // Sentence-ending periods MUST still match legitimate private IPs and mobile numbers
+        let real = "Server is 10.0.0.1. Call 13800138000.";
+        let real_hits = scan_sensitive_data(real);
+        assert_eq!(real_hits.len(), 2);
+        assert_eq!(real_hits[0].kind, SensitiveKind::PrivateIpv4);
+        assert_eq!(real_hits[1].kind, SensitiveKind::ChineseMobile);
     }
 
     #[test]

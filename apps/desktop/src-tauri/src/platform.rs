@@ -107,19 +107,26 @@ pub fn perform_os_paste(
 
     #[cfg(target_os = "windows")]
     {
-        let focus_ready = if let Some(fg) = foreground {
-            win32_clipboard::wait_for_foreground_window(
+        let chord = if let Some(fg) = foreground {
+            let focus_ready = win32_clipboard::wait_for_foreground_window(
                 fg.native_handle,
                 Duration::from_millis(100),
-            )
+            );
+            if focus_ready {
+                paste_chord_for("windows", app_kind, false)
+            } else {
+                tracing::warn!(
+                    "Target window did not regain foreground focus within 100ms; degrading to ClipboardOnlyFallback"
+                );
+                PasteChord::ClipboardOnlyFallback
+            }
         } else {
-            true
-        };
-        let chord = if focus_ready {
-            paste_chord_for("windows", app_kind, false)
-        } else {
-            tracing::warn!(
-                "Target window did not regain foreground focus within 100ms; degrading to ClipboardOnlyFallback"
+            // No target foreground window was captured (e.g. first launch or returning from Studio):
+            // wait 50ms for Spotlight hide to settle and degrade safely to ClipboardOnlyFallback so
+            // we never inject blind Ctrl+V into an unknown window or erase the clipboard (#41 Med#7).
+            std::thread::sleep(Duration::from_millis(50));
+            tracing::debug!(
+                "No prior foreground window captured on Windows; degrading to ClipboardOnlyFallback"
             );
             PasteChord::ClipboardOnlyFallback
         };
@@ -149,6 +156,8 @@ pub fn perform_os_paste(
         let chord = if is_wayland || !has_x11 || !unix_clipboard::command_exists("xdotool") {
             PasteChord::ClipboardOnlyFallback
         } else {
+            // Allow X11 window manager to complete focus handoff back to the previous app after hide() (#41 Med#7).
+            std::thread::sleep(Duration::from_millis(50));
             paste_chord_for("linux", app_kind, false)
         };
         let delay = restore_delay_for(app_kind);

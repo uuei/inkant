@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { SpotlightView } from "./components/SpotlightView";
 import { inkantApi, isTauriRuntime } from "./lib/bridge";
 import type { AssetSummary } from "./types";
@@ -21,6 +21,20 @@ function readInitialDark(): boolean {
   return true;
 }
 
+/** Wraps raw clipboard snippets containing Jinja syntax so Spotlight rendering never fails (#41 Med#1). */
+function sanitizeCapturedBody(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "请把以下内容提炼为 3 条可执行要点：\n\n{{ input }}";
+  }
+  const hasJinjaDelims = trimmed.includes("{{") || trimmed.includes("{%");
+  const hasExplicitInput = /\{\{\s*input\s*\}\}/.test(trimmed);
+  if (hasJinjaDelims && !hasExplicitInput) {
+    return `请分析以下内容：\n\n{% raw %}\n${trimmed}\n{% endraw %}`;
+  }
+  return trimmed;
+}
+
 export function App() {
   const searchParams =
     typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
@@ -33,6 +47,9 @@ export function App() {
   const [studioTarget, setStudioTarget] = useState<{ id: string; nonce: number } | undefined>(
     initialAssetId ? { id: initialAssetId, nonce: 0 } : undefined,
   );
+  const [hotkeyWarning, setHotkeyWarning] = useState<string | null>(null);
+  const [quickCapturing, setQuickCapturing] = useState(false);
+  const quickCaptureLockRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -66,6 +83,26 @@ export function App() {
   useEffect(() => {
     void reloadAssets();
   }, [reloadAssets]);
+
+  // Check global hotkey registration health on desktop startup (#41 High#1)
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    void inkantApi
+      .getBootstrapInfo()
+      .then((info) => {
+        if (info.hotkey_registered === false) {
+          setHotkeyWarning(
+            info.hotkey_error ||
+              `全局快捷键 ${info.default_hotkey} 已被其他软件占用，可通过系统托盘唤起窗口`,
+          );
+        } else {
+          setHotkeyWarning(null);
+        }
+      })
+      .catch(() => {
+        // non-fatal bootstrap check
+      });
+  }, []);
 
   // Listen to backend Tauri events for cross-window vault sync & asset selection
   useEffect(() => {
@@ -136,35 +173,52 @@ export function App() {
     setMode("spotlight");
   }, []);
 
-  const handleQuickCapture = async () => {
-    let clip = "请把以下内容提炼为 3 条可执行要点：\n\n{{ input }}";
+  const handleQuickCapture = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    if (quickCaptureLockRef.current) return { ok: false };
+    quickCaptureLockRef.current = true;
+    setQuickCapturing(true);
     try {
-      const read = await inkantApi.readClipboardText();
-      if (read && read.trim()) clip = read;
-    } catch {
-      // Headless / permission fallback
+      let clip = "";
+      try {
+        const read = await inkantApi.readClipboardText();
+        if (read && read.trim()) clip = read;
+      } catch {
+        // Headless / permission fallback
+      }
+      const body = sanitizeCapturedBody(clip);
+      const id = `captured-${Date.now().toString(36)}`;
+      await inkantApi.saveAsset({
+        id,
+        title: "剪贴板快捕提示词",
+        alias: null,
+        kind: "prompt",
+        tags: ["快捕"],
+        description: "通过快捷按钮从剪贴板一键捕获",
+        variables: body.includes("{{ input }}")
+          ? [{ name: "input", label: "输入内容", type: "textarea", options: [], source: "clipboard" }]
+          : [],
+        body,
+        snapshot_label: "剪贴板快捕",
+      });
+      await reloadAssets();
+      handleOpenStudio(id);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    } finally {
+      quickCaptureLockRef.current = false;
+      setQuickCapturing(false);
     }
-    const id = `captured-${Date.now().toString(36)}`;
-    await inkantApi.saveAsset({
-      id,
-      title: "剪贴板快捕提示词",
-      alias: null,
-      kind: "prompt",
-      tags: ["快捕"],
-      description: "通过全局快捷键从剪贴板一键捕获",
-      variables: [],
-      body: clip,
-      snapshot_label: "剪贴板快捕",
-    });
-    await reloadAssets();
-    handleOpenStudio(id);
-  };
+  }, [handleOpenStudio, reloadAssets]);
 
   if (mode === "studio") {
     return (
       <Suspense
         fallback={
-          <div className="flex h-full items-center justify-center text-xs opacity-60">
+          <div
+            className="flex h-full items-center justify-center font-mono text-xs"
+            style={{ color: "var(--ink-fg-muted)" }}
+          >
             正在加载 Inkant Studio...
           </div>
         }
@@ -185,9 +239,12 @@ export function App() {
     <SpotlightView
       assets={assets}
       dark={dark}
+      hotkeyWarning={hotkeyWarning}
+      quickCapturing={quickCapturing}
       onToggleDark={() => setDark((d) => !d)}
       onSwitchToStudio={handleOpenStudio}
-      onQuickCapture={() => void handleQuickCapture()}
+      onQuickCapture={handleQuickCapture}
+      onReloadAssets={reloadAssets}
     />
   );
 }

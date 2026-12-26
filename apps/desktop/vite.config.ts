@@ -8,15 +8,27 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          codemirror: [
-            "@codemirror/state",
-            "@codemirror/view",
-            "@codemirror/language",
-            "@codemirror/lang-markdown",
-            "@codemirror/commands",
-          ],
-          react: ["react", "react-dom"],
+        manualChunks(id) {
+          if (
+            id.includes("node_modules/react/") ||
+            id.includes("node_modules/react-dom/") ||
+            id.includes("node_modules/scheduler/")
+          ) {
+            return "react";
+          }
+          if (
+            id.includes("node_modules/@codemirror/") ||
+            id.includes("node_modules/@lezer/") ||
+            id.includes("node_modules/style-mod/") ||
+            id.includes("node_modules/w3c-keyname/") ||
+            id.includes("node_modules/crelt/")
+          ) {
+            return "codemirror";
+          }
+          if (id.includes("node_modules/lucide-react/")) {
+            return "icons";
+          }
+          return undefined;
         },
       },
     },

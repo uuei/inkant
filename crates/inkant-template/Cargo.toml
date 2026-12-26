@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["exact-tokens"]
+exact-tokens = ["dep:tiktoken-rs"]
+
 [dependencies]
 inkant-core.workspace = true
 minijinja.workspace = true
@@ -15,7 +19,7 @@ regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-tiktoken-rs.workspace = true
+tiktoken-rs = { workspace = true, optional = true }
 tokio.workspace = true
 url.workspace = true
 

@@ -22,12 +22,12 @@ inkant-llm.workspace = true
 inkant-os.workspace = true
 inkant-search.workspace = true
 inkant-security.workspace = true
-inkant-template.workspace = true
+inkant-template = { workspace = true, default-features = false }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tauri.workspace = true
+tauri = { workspace = true, features = ["tray-icon"] }
 tauri-plugin-global-shortcut.workspace = true
 tokio.workspace = true
 tracing.workspace = true

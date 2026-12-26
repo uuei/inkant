@@ -2,9 +2,11 @@
 //! Blake3 self-write deduplication, SQLite WAL shadow cache, Time-Machine
 //! incremental snapshots, presets, MCP client config generation, and importers/exporters.
 
+pub mod backup;
 pub mod importers;
 pub mod mcp_config;
 pub mod presets;
+pub mod stats;
 pub mod watcher;
 
 use std::borrow::Cow;
@@ -19,12 +21,21 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-pub use mcp_config::{McpClientTarget, generate_client_mcp_config};
+pub use backup::{
+    BACKUP_SCHEMA_VERSION, BackupAssetEntry, BackupRestoreReport, BackupUsageEntry, ConflictPolicy,
+    InkantVaultBackup, MAX_BACKUP_ASSETS, MAX_BACKUP_JSON_BYTES, export_vault_backup,
+    restore_vault_backup,
+};
+pub use mcp_config::{McpClientTarget, generate_client_mcp_config, strip_windows_verbatim_prefix};
+pub use stats::{
+    DailyUsagePoint, TagCount, TopAssetStat, VaultStats, query_vault_stats, reset_usage_stats,
+};
 
-const MAX_VAULT_DEPTH: usize = 16;
+pub(crate) const MAX_VAULT_DEPTH: usize = 16;
 const MAX_NON_STARRED_SNAPSHOTS: i64 = 100;
 const SELF_WRITE_TTL: Duration = Duration::from_secs(30);
 const SELF_WRITE_MAX_ENTRIES: usize = 1024;
+const USAGE_DAILY_RETENTION_DAYS: i64 = 30;
 
 /// Errors returned by `inkant-core` storage and parsing operations.
 #[derive(Debug, Error)]
@@ -54,6 +65,28 @@ pub(crate) fn unix_timestamp_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Converts days since Unix epoch (`1970-01-01`) to `(year, month, day)` in UTC using
+/// Howard Hinnant's pure-integer `civil_from_days` algorithm (zero `chrono` dependency).
+#[inline]
+pub(crate) fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+#[inline]
+pub(crate) fn utc_day_string_from_unix_secs(ts_secs: i64) -> String {
+    let (y, m, d) = civil_from_days(ts_secs.div_euclid(86_400));
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Returns `true` if `name` (case-insensitive) is a Windows reserved DOS device name
@@ -170,6 +203,10 @@ impl AssetKind {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Interactive variable metadata rendered as visual chips in Spotlight & Studio.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VariableSpec {
@@ -184,6 +221,8 @@ pub struct VariableSpec {
     pub default: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remember: Option<bool>,
 }
 
 fn default_var_type() -> String {
@@ -205,6 +244,8 @@ pub struct AssetFrontmatter {
     pub description: Option<String>,
     #[serde(default)]
     pub variables: Vec<VariableSpec>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
 }
 
 /// Parsed Inkant Markdown asset loaded from disk.
@@ -295,6 +336,7 @@ impl PromptDoc {
                     tags: Vec::new(),
                     description: None,
                     variables: Vec::new(),
+                    pinned: false,
                 }
             } else {
                 let fm: AssetFrontmatter = serde_yaml_ng::from_str(yaml_block)?;
@@ -320,6 +362,7 @@ impl PromptDoc {
                 tags: Vec::new(),
                 description: None,
                 variables: Vec::new(),
+                pinned: false,
             },
             body: normalized.into_owned(),
             path,
@@ -465,6 +508,183 @@ pub fn load_vault(root: &Path) -> Result<Vec<PromptDoc>, CoreError> {
     Ok(docs)
 }
 
+/// File-level validation diagnostic reported by [`scan_vault_raw`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultFileError {
+    pub path: PathBuf,
+    pub code: String,
+    pub message: String,
+}
+
+/// Complete non-lossy scan of a vault directory for `inkant validate`, reporting
+/// all valid deduplicated documents alongside every file/frontmatter/ID/alias error.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultRawScan {
+    pub docs: Vec<PromptDoc>,
+    pub file_errors: Vec<VaultFileError>,
+    pub total_markdown_files: usize,
+}
+
+/// Recursively scans `root` without silently swallowing bad UTF-8, broken YAML/frontmatter,
+/// invalid or Windows-reserved IDs, case-insensitive duplicate IDs, or duplicate non-empty aliases.
+pub fn scan_vault_raw(root: &Path) -> Result<VaultRawScan, CoreError> {
+    if !root.exists() {
+        return Ok(VaultRawScan {
+            docs: Vec::new(),
+            file_errors: Vec::new(),
+            total_markdown_files: 0,
+        });
+    }
+
+    let mut paths = Vec::new();
+    collect_markdown_paths(root, 0, &mut paths)?;
+    paths.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+
+    let total_markdown_files = paths.len();
+    let mut parsed_docs: Vec<PromptDoc> = Vec::with_capacity(total_markdown_files);
+    let mut file_errors: Vec<VaultFileError> = Vec::new();
+
+    for path in paths {
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(err) => {
+                file_errors.push(VaultFileError {
+                    path,
+                    code: "IO_ERROR".to_string(),
+                    message: format!("Failed to read file: {err}"),
+                });
+                continue;
+            }
+        };
+        let raw = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                file_errors.push(VaultFileError {
+                    path,
+                    code: "INVALID_UTF8".to_string(),
+                    message: format!("Invalid UTF-8 encoding: {err}"),
+                });
+                continue;
+            }
+        };
+        match PromptDoc::parse_markdown(&path, &raw) {
+            Ok(doc) => parsed_docs.push(doc),
+            Err(CoreError::InvalidFrontmatter(_)) => {
+                file_errors.push(VaultFileError {
+                    path,
+                    code: "INVALID_FRONTMATTER".to_string(),
+                    message: "Unclosed or invalid YAML frontmatter delimiter (`---`)".to_string(),
+                });
+            }
+            Err(CoreError::Yaml(err)) => {
+                file_errors.push(VaultFileError {
+                    path,
+                    code: "INVALID_YAML".to_string(),
+                    message: format!("YAML frontmatter parse error: {err}"),
+                });
+            }
+            Err(CoreError::InvalidAssetId(id, reason)) => {
+                file_errors.push(VaultFileError {
+                    path,
+                    code: "INVALID_ASSET_ID".to_string(),
+                    message: format!("Invalid asset ID `{id}`: {reason}"),
+                });
+            }
+            Err(err) => {
+                file_errors.push(VaultFileError {
+                    path,
+                    code: "PARSE_ERROR".to_string(),
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    // Deterministic priority matches `load_vault`: shallower paths win, then lexicographic path.
+    parsed_docs.sort_by(|a, b| {
+        a.frontmatter
+            .id
+            .to_ascii_lowercase()
+            .cmp(&b.frontmatter.id.to_ascii_lowercase())
+            .then_with(|| {
+                a.path
+                    .components()
+                    .count()
+                    .cmp(&b.path.components().count())
+            })
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut seen_ids: HashMap<String, PathBuf> = HashMap::with_capacity(parsed_docs.len());
+    let mut docs: Vec<PromptDoc> = Vec::with_capacity(parsed_docs.len());
+    for doc in parsed_docs {
+        let id_ci = doc.frontmatter.id.to_ascii_lowercase();
+        if let Some(first_path) = seen_ids.get(&id_ci) {
+            file_errors.push(VaultFileError {
+                path: doc.path.clone(),
+                code: "DUPLICATE_ID".to_string(),
+                message: format!(
+                    "Duplicate asset ID `{}` (case-insensitive collision with `{}`)",
+                    doc.frontmatter.id,
+                    first_path.display()
+                ),
+            });
+            continue;
+        }
+        seen_ids.insert(id_ci, doc.path.clone());
+        docs.push(doc);
+    }
+
+    // Sort valid docs deterministically by path depth & path to report duplicate aliases cleanly.
+    docs.sort_by(|a, b| {
+        a.path
+            .components()
+            .count()
+            .cmp(&b.path.components().count())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut seen_aliases: HashMap<String, (String, PathBuf)> = HashMap::new();
+    for doc in &docs {
+        if let Some(alias) = doc
+            .frontmatter
+            .alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            let alias_ci = alias.to_ascii_lowercase();
+            if let Some((first_id, first_path)) = seen_aliases.get(&alias_ci) {
+                file_errors.push(VaultFileError {
+                    path: doc.path.clone(),
+                    code: "DUPLICATE_ALIAS".to_string(),
+                    message: format!(
+                        "Duplicate alias `{alias}` on `{}` (already declared by `{first_id}` in `{}`)",
+                        doc.frontmatter.id,
+                        first_path.display()
+                    ),
+                });
+            } else {
+                seen_aliases.insert(alias_ci, (doc.frontmatter.id.clone(), doc.path.clone()));
+            }
+        }
+    }
+
+    docs.sort_by(|a, b| a.frontmatter.id.cmp(&b.frontmatter.id));
+    file_errors.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.code.cmp(&b.code)));
+
+    Ok(VaultRawScan {
+        docs,
+        file_errors,
+        total_markdown_files,
+    })
+}
+
 fn collect_markdown_paths(
     dir: &Path,
     depth: usize,
@@ -593,7 +813,8 @@ impl SelfWriteFilter {
 }
 
 /// Opens the local disposable SQLite shadow cache in WAL mode with 5s busy timeout,
-/// tuned 8 MiB page cache, 64 MiB mmap, covering snapshot index, and optimized FTS5 table.
+/// tuned 8 MiB page cache, 64 MiB mmap, covering snapshot index, idempotent column
+/// migrations (`pinned`, `chars_saved`, `usage_daily`), and optimized FTS5 table.
 pub fn open_shadow_cache(db_path: &Path) -> Result<Connection, CoreError> {
     if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -616,7 +837,9 @@ pub fn open_shadow_cache(db_path: &Path) -> Result<Connection, CoreError> {
             path TEXT NOT NULL,
             content_hash TEXT NOT NULL,
             use_count INTEGER NOT NULL DEFAULT 0,
-            last_used_at INTEGER NOT NULL DEFAULT 0
+            last_used_at INTEGER NOT NULL DEFAULT 0,
+            pinned INTEGER NOT NULL DEFAULT 0,
+            chars_saved INTEGER NOT NULL DEFAULT 0
         );
         -- Note: keep default `detail=full` alongside `prefix='2 3'`; `detail=column` strips
         -- term frequencies from posting lists, forcing SQLite `bm25()` to re-read and re-tokenize
@@ -638,23 +861,70 @@ pub fn open_shadow_cache(db_path: &Path) -> Result<Connection, CoreError> {
             created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_snapshots_asset_id ON snapshots(asset_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_snapshots_starred ON snapshots(asset_id, starred DESC, id DESC);
+        CREATE TABLE IF NOT EXISTS usage_daily (
+            day TEXT PRIMARY KEY,
+            uses INTEGER NOT NULL DEFAULT 0,
+            chars_saved INTEGER NOT NULL DEFAULT 0
+        );
         CREATE TABLE IF NOT EXISTS kv_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
         "#,
     )?;
+    ensure_assets_columns(&conn)?;
     Ok(conn)
 }
 
+fn read_table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, CoreError> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut cols = HashSet::new();
+    for r in rows {
+        cols.insert(r?);
+    }
+    Ok(cols)
+}
+
+/// Idempotently adds newly introduced columns (`pinned`, `chars_saved`) to pre-existing
+/// `assets` tables via `PRAGMA table_info(assets)`, serialized under `BEGIN IMMEDIATE`
+/// only when a migration is actually required.
+fn ensure_assets_columns(conn: &Connection) -> Result<(), CoreError> {
+    let existing = read_table_columns(conn, "assets")?;
+    let needs_pinned = !existing.contains("pinned");
+    let needs_chars_saved = !existing.contains("chars_saved");
+    if !needs_pinned && !needs_chars_saved {
+        return Ok(());
+    }
+
+    let tx = ImmediateTxGuard::begin(conn)?;
+    let current = read_table_columns(conn, "assets")?;
+    if !current.contains("pinned") {
+        conn.execute(
+            "ALTER TABLE assets ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !current.contains("chars_saved") {
+        conn.execute(
+            "ALTER TABLE assets ADD COLUMN chars_saved INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// RAII rollback guard for `BEGIN IMMEDIATE` transactions on `&Connection`.
-struct ImmediateTxGuard<'a> {
+pub(crate) struct ImmediateTxGuard<'a> {
     conn: &'a Connection,
     committed: bool,
 }
 
 impl<'a> ImmediateTxGuard<'a> {
-    fn begin(conn: &'a Connection) -> Result<Self, CoreError> {
+    pub(crate) fn begin(conn: &'a Connection) -> Result<Self, CoreError> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         Ok(Self {
             conn,
@@ -662,7 +932,7 @@ impl<'a> ImmediateTxGuard<'a> {
         })
     }
 
-    fn commit(mut self) -> Result<(), CoreError> {
+    pub(crate) fn commit(mut self) -> Result<(), CoreError> {
         self.conn.execute_batch("COMMIT")?;
         self.committed = true;
         Ok(())
@@ -726,11 +996,26 @@ pub fn record_snapshot(
     Ok(Some(row_id))
 }
 
-/// Lists snapshots for `asset_id`, newest first.
+/// Lists snapshots for `asset_id`, always retaining ALL starred snapshots plus the 50 most recent
+/// snapshots (deduplicated), ordered with starred milestones first then newest first (#41 Med#4).
 pub fn list_snapshots(conn: &Connection, asset_id: &str) -> Result<Vec<SnapshotRecord>, CoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, asset_id, content_hash, body, label, starred, created_at
-         FROM snapshots WHERE asset_id = ?1 ORDER BY id DESC LIMIT 50",
+         FROM (
+             SELECT id, asset_id, content_hash, body, label, starred, created_at
+             FROM snapshots
+             WHERE asset_id = ?1 AND starred = 1
+             UNION
+             SELECT id, asset_id, content_hash, body, label, starred, created_at
+             FROM (
+                 SELECT id, asset_id, content_hash, body, label, starred, created_at
+                 FROM snapshots
+                 WHERE asset_id = ?1
+                 ORDER BY id DESC
+                 LIMIT 50
+             )
+         )
+         ORDER BY starred DESC, id DESC",
     )?;
     let rows = stmt.query_map(params![asset_id], |row| {
         Ok(SnapshotRecord {
@@ -766,14 +1051,47 @@ pub fn set_snapshot_starred(
     Ok(())
 }
 
-/// Increments Frecency usage counters for `asset_id`.
-pub fn record_asset_usage(conn: &Connection, asset_id: &str) -> Result<(), CoreError> {
+/// Increments Frecency usage counters and saved-character telemetry for `asset_id`,
+/// updating both `assets` and the 30-day UTC `usage_daily` table atomically.
+pub fn record_asset_usage_with_chars(
+    conn: &Connection,
+    asset_id: &str,
+    chars_saved: u64,
+) -> Result<(), CoreError> {
     let now = unix_timestamp_secs();
+    let chars_i64 = chars_saved.min(i64::MAX as u64) as i64;
+    let day = utc_day_string_from_unix_secs(now);
+    let cutoff_day =
+        utc_day_string_from_unix_secs(now.saturating_sub(USAGE_DAILY_RETENTION_DAYS * 86_400));
+
+    let tx = ImmediateTxGuard::begin(conn)?;
     conn.execute(
-        "UPDATE assets SET use_count = use_count + 1, last_used_at = ?2 WHERE id = ?1",
-        params![asset_id, now],
+        "UPDATE assets
+         SET use_count = use_count + 1,
+             last_used_at = ?2,
+             chars_saved = chars_saved + ?3
+         WHERE id = ?1",
+        params![asset_id, now, chars_i64],
     )?;
+    conn.execute(
+        "INSERT INTO usage_daily (day, uses, chars_saved)
+         VALUES (?1, 1, ?2)
+         ON CONFLICT(day) DO UPDATE SET
+             uses = uses + 1,
+             chars_saved = chars_saved + excluded.chars_saved",
+        params![day, chars_i64],
+    )?;
+    conn.execute(
+        "DELETE FROM usage_daily WHERE day < ?1",
+        params![cutoff_day],
+    )?;
+    tx.commit()?;
     Ok(())
+}
+
+/// Increments Frecency usage counters for `asset_id` (delegates to [`record_asset_usage_with_chars`] with `0`).
+pub fn record_asset_usage(conn: &Connection, asset_id: &str) -> Result<(), CoreError> {
+    record_asset_usage_with_chars(conn, asset_id, 0)
 }
 
 /// Represents a single line-level diff operation for Time-Machine history comparison.
@@ -994,10 +1312,147 @@ mod tests {
         assert_eq!(starred_still_exists, 1);
 
         let snaps = list_snapshots(&conn, "cr").unwrap();
-        assert_eq!(snaps.len(), 50);
+        // 1 early starred snapshot + 50 most recent non-starred snapshots (#41 Med#4)
+        assert_eq!(snaps.len(), 51);
+        assert_eq!(snaps[0].id, s1);
+        assert!(snaps[0].starred);
+        assert_eq!(snaps[0].body, "v0 starred");
 
         let diff = line_diff("v1 body\n", "v2 body\n");
         assert!(diff.iter().any(|d| d.tag == DiffTag::Delete));
         assert!(diff.iter().any(|d| d.tag == DiffTag::Insert));
+    }
+
+    #[test]
+    fn frontmatter_pinned_and_variable_remember_are_backwards_compatible() {
+        let legacy_md = "---\nid: legacy\ntitle: Legacy Card\nvariables:\n  - name: code\n    type: textarea\n---\n\n{{ code }}\n";
+        let doc = PromptDoc::parse_markdown("legacy.md", legacy_md).expect("parse legacy");
+        assert!(!doc.frontmatter.pinned);
+        assert_eq!(doc.frontmatter.variables[0].remember, None);
+
+        // When pinned == false and remember == None, serialization omits both keys
+        let out_legacy = doc.to_markdown().expect("serialize legacy");
+        assert!(!out_legacy.contains("pinned:"));
+        assert!(!out_legacy.contains("remember:"));
+
+        // When set, both round-trip cleanly
+        let mut pinned_doc = doc.clone();
+        pinned_doc.frontmatter.pinned = true;
+        pinned_doc.frontmatter.variables[0].remember = Some(false);
+        let out_pinned = pinned_doc.to_markdown().expect("serialize pinned");
+        assert!(out_pinned.contains("pinned: true"));
+        assert!(out_pinned.contains("remember: false"));
+
+        let reparsed = PromptDoc::parse_markdown("legacy.md", &out_pinned).expect("reparse pinned");
+        assert!(reparsed.frontmatter.pinned);
+        assert_eq!(reparsed.frontmatter.variables[0].remember, Some(false));
+    }
+
+    #[test]
+    fn migrates_legacy_shadow_cache_idempotently_and_computes_utc_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(utc_day_string_from_unix_secs(1_798_243_200), "2026-12-26");
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a legacy v0.1 database WITHOUT `pinned`, `chars_saved`, or `usage_daily`
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE assets (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    alias TEXT,
+                    kind TEXT NOT NULL,
+                    tags TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    use_count INTEGER NOT NULL DEFAULT 0,
+                    last_used_at INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO assets (id, title, alias, kind, tags, path, content_hash, use_count, last_used_at)
+                VALUES ('old-card', 'Old', 'oc', 'prompt', 'rust', 'old.md', 'h1', 3, 100);",
+            )
+            .unwrap();
+        }
+
+        // Opening twice via open_shadow_cache must migrate cleanly & idempotently
+        let conn1 = open_shadow_cache(&db_path).expect("migrate 1");
+        drop(conn1);
+        let conn2 = open_shadow_cache(&db_path).expect("migrate 2 idempotent");
+
+        record_asset_usage_with_chars(&conn2, "old-card", 420).expect("record chars");
+        let (uc, chars, pinned): (i64, i64, i64) = conn2
+            .query_row(
+                "SELECT use_count, chars_saved, pinned FROM assets WHERE id = 'old-card'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((uc, chars, pinned), (4, 420, 0));
+
+        let daily_uses: i64 = conn2
+            .query_row("SELECT SUM(uses) FROM usage_daily", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(daily_uses, 1);
+    }
+
+    #[test]
+    fn scan_vault_raw_reports_all_validation_errors_without_dropping_valid_docs() {
+        let dir = tempdir().expect("tempdir");
+        write_atomic(
+            &dir.path().join("good-a.md"),
+            "---\nid: good-a\ntitle: Good A\nalias: ga\n---\nbody A",
+        )
+        .unwrap();
+        write_atomic(
+            &dir.path().join("good-b.md"),
+            "---\nid: good-b\ntitle: Good B\nalias: GA\n---\nbody B",
+        )
+        .unwrap();
+        let sub = dir.path().join("imported");
+        fs::create_dir_all(&sub).unwrap();
+        write_atomic(
+            &sub.join("dup-a.md"),
+            "---\nid: GOOD-A\ntitle: Dup A\n---\ndup body",
+        )
+        .unwrap();
+        fs::write(dir.path().join("bad-utf8.md"), [0xFFu8, 0xFE, 0x80]).unwrap();
+        write_atomic(
+            &dir.path().join("bad-yaml.md"),
+            "---\nid: [broken\n---\nbody",
+        )
+        .unwrap();
+        write_atomic(
+            &dir.path().join("bad-id.md"),
+            "---\nid: CON\ntitle: Reserved\n---\nbody",
+        )
+        .unwrap();
+        write_atomic(
+            &dir.path().join("unclosed.md"),
+            "---\nid: unclosed\ntitle: Unclosed\nno closing fence",
+        )
+        .unwrap();
+
+        let scan = scan_vault_raw(dir.path()).expect("scan_vault_raw ok");
+        assert_eq!(scan.total_markdown_files, 7);
+        assert_eq!(scan.docs.len(), 2);
+        let codes: HashSet<&str> = scan.file_errors.iter().map(|e| e.code.as_str()).collect();
+        for expected in [
+            "INVALID_UTF8",
+            "INVALID_YAML",
+            "INVALID_ASSET_ID",
+            "INVALID_FRONTMATTER",
+            "DUPLICATE_ID",
+            "DUPLICATE_ALIAS",
+        ] {
+            assert!(
+                codes.contains(expected),
+                "expected error code `{expected}` in {codes:?}"
+            );
+        }
     }
 }

@@ -158,11 +158,41 @@ def run_suite() -> None:
             assert_no_horizontal_overflow(page, "studio-compact-960x640")
             page.screenshot(path=str(SHOT_DIR / "08-studio-compact-warm-paper.png"))
 
+            # 8. Widescreen Dark Studio: Variable Designer + Live Inspector Drawer + Telemetry HUD
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.locator('[aria-label="切换主题"]').click()
+            page.wait_for_timeout(120)
+            page.locator('[data-testid="toggle-variables-panel-btn"]').click()
+            page.wait_for_selector('[data-testid="variables-designer-panel"]')
+            page.locator('[data-testid="open-inspector-btn"]').click()
+            page.wait_for_selector('[data-testid="studio-inspector-drawer"]')
+            page.wait_for_selector('[data-testid="telemetry-hud-bar"]')
+            page.wait_for_timeout(200)
+            assert_no_horizontal_overflow(page, "studio-inspector-vars-1440")
+            page.screenshot(path=str(SHOT_DIR / "09-studio-inspector-vars.png"))
+            page.locator('[data-testid="toggle-variables-panel-btn"]').click()
+            page.locator('[data-testid="open-inspector-btn"]').click()
+
+            # 9. Command Palette (Ctrl+K) + Vault Insights & JSON Backup Modal
+            page.keyboard.press("Control+k")
+            page.wait_for_selector('[data-testid="command-palette-modal"]')
+            page.locator('[data-testid="command-palette-input"]').fill("统计")
+            page.wait_for_timeout(80)
+            page.keyboard.press("Enter")
+            page.wait_for_selector('[data-testid="vault-insights-modal"]')
+            page.wait_for_timeout(160)
+            assert_no_horizontal_overflow(page, "vault-insights-1440")
+            page.screenshot(path=str(SHOT_DIR / "10-command-palette-insights.png"))
+            page.locator('[data-testid="insights-tab-backup"]').click()
+            page.locator('[data-testid="export-vault-backup-btn"]').click()
+            page.wait_for_selector('[data-testid="insights-banner"]')
+            page.keyboard.press("Escape")
+
             browser.close()
 
         assert not console_errors, f"Browser console errors detected: {console_errors}"
         assert not page_errors, f"Uncaught page errors detected: {page_errors}"
-        print(f"[E2E OK] All Playwright interaction flows & 8 visual screenshots passed in {SHOT_DIR}")
+        print(f"[E2E OK] All Playwright interaction flows & 10 visual screenshots passed in {SHOT_DIR}")
     finally:
         httpd.shutdown()
         httpd.server_close()

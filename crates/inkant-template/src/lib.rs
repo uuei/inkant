@@ -23,6 +23,7 @@ use rand::RngExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+#[cfg(feature = "exact-tokens")]
 use tiktoken_rs::CoreBPE;
 use url::{Host, Url};
 
@@ -33,6 +34,7 @@ const MAX_RENDERED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_FILE_INJECT_BYTES: usize = 128 * 1024;
 const MAX_GIT_DIFF_BYTES: usize = 64 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 5;
 const MAX_HTML_TAG_DEPTH: usize = 256;
 const MINIJINJA_FUEL: u64 = 50_000;
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
@@ -76,6 +78,12 @@ static FILE_INJECT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\{\{\s*file:([^}\n]+?)\s*\}\}").expect("valid file inject regex")
 });
 
+static RAW_OPEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{%-?\s*raw\s*-?%\}").expect("valid raw open regex"));
+
+static RAW_CLOSE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{%-?\s*endraw\s*-?%\}").expect("valid raw close regex"));
+
 /// Shared MiniJinja `Environment` initialized once with fuel limit to block DoS loops.
 static JINJA_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
     let mut env = Environment::new();
@@ -83,6 +91,7 @@ static JINJA_ENV: LazyLock<Environment<'static>> = LazyLock::new(|| {
     env
 });
 
+#[cfg(feature = "exact-tokens")]
 static O200K_BPE: LazyLock<Option<CoreBPE>> = LazyLock::new(|| tiktoken_rs::o200k_base().ok());
 
 /// Runtime context values supplied when rendering a prompt in Spotlight / Studio / CLI / MCP.
@@ -104,6 +113,43 @@ pub struct RenderOutput {
     pub resolved_includes: Vec<String>,
 }
 
+/// Static template health diagnostics produced by [`inspect_template_health`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateHealthReport {
+    pub syntax_error: Option<String>,
+    pub dangling_includes: Vec<String>,
+    pub cyclic_includes: Vec<String>,
+    pub undeclared_vars: Vec<String>,
+    pub unused_vars: Vec<String>,
+    pub fast_tokens: usize,
+    pub resolved_includes: Vec<String>,
+}
+
+/// Finds all byte spans enclosed in MiniJinja `{% raw %}...{% endraw %}` blocks so
+/// `@include(...)` directives inside literal examples are never expanded (#41 Med#8).
+fn find_raw_block_ranges(source: &str) -> Vec<(usize, usize)> {
+    if !source.contains("raw") {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open) = RAW_OPEN_RE.find_at(source, cursor) {
+        if let Some(close) = RAW_CLOSE_RE.find_at(source, open.end()) {
+            ranges.push((open.start(), close.end()));
+            cursor = close.end();
+        } else {
+            ranges.push((open.start(), source.len()));
+            break;
+        }
+    }
+    ranges
+}
+
+#[inline]
+fn is_inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
 /// Extracts all undeclared variable names referenced in a MiniJinja template.
 pub fn extract_variables(source: &str) -> Result<Vec<String>, TemplateError> {
     // Strip `{{file:...}}` before MiniJinja parses because `:` is not valid Jinja identifier syntax.
@@ -117,17 +163,22 @@ pub fn extract_variables(source: &str) -> Result<Vec<String>, TemplateError> {
     Ok(vars.into_iter().collect())
 }
 
+#[inline]
+fn is_builtin_var(name: &str) -> bool {
+    let root = name.split('.').next().unwrap_or(name);
+    matches!(root, "clipboard" | "git" | "url")
+}
+
 /// Merges frontmatter-declared `VariableSpec`s with AST-discovered undeclared variables.
 /// If the template body currently has a syntax error (e.g. mid-edit), gracefully falls back
 /// to preserving `doc.frontmatter.variables` instead of dropping declared variables.
 pub fn resolve_variable_specs(doc: &PromptDoc) -> Result<Vec<VariableSpec>, TemplateError> {
     let mut specs = doc.frontmatter.variables.clone();
     let declared: HashSet<String> = specs.iter().map(|v| v.name.clone()).collect();
-    let builtins = ["clipboard", "git", "url"];
 
     if let Ok(discovered) = extract_variables(&doc.body) {
         for var in discovered {
-            if declared.contains(&var) || builtins.contains(&var.as_str()) {
+            if declared.contains(&var) || is_builtin_var(&var) {
                 continue;
             }
             specs.push(VariableSpec {
@@ -137,6 +188,7 @@ pub fn resolve_variable_specs(doc: &PromptDoc) -> Result<Vec<VariableSpec>, Temp
                 options: Vec::new(),
                 default: None,
                 source: None,
+                remember: None,
             });
         }
     }
@@ -149,7 +201,171 @@ struct IncludeBudget {
     total_bytes: usize,
 }
 
-/// Expands `@include(slug)` directives recursively with cycle, depth, count, and total-byte guards.
+/// Performs fast, zero-I/O static health inspection on a prompt template:
+/// - Collects ALL dangling & cyclic `@include(...)` targets (skipping `{% raw %}` blocks)
+/// - Validates MiniJinja syntax (reporting line numbers when available)
+/// - Computes `undeclared_vars` (excluding `clipboard`/`git.*`/`url.*`), `unused_vars`, `fast_tokens`,
+///   and `resolved_includes`.
+pub fn inspect_template_health(
+    root_id: &str,
+    body: &str,
+    declared: &[VariableSpec],
+    resolver: &dyn Fn(&str) -> Option<String>,
+) -> TemplateHealthReport {
+    let mut stack = HashSet::new();
+    stack.insert(root_id.to_string());
+    let mut budget = IncludeBudget::default();
+    let mut dangling = Vec::new();
+    let mut dangling_seen = HashSet::new();
+    let mut cyclic = Vec::new();
+    let mut cyclic_seen = HashSet::new();
+    let mut resolved = Vec::new();
+    let mut resolved_seen = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_includes(
+        source: &str,
+        resolver: &dyn Fn(&str) -> Option<String>,
+        stack: &mut HashSet<String>,
+        budget: &mut IncludeBudget,
+        depth: usize,
+        dangling: &mut Vec<String>,
+        dangling_seen: &mut HashSet<String>,
+        cyclic: &mut Vec<String>,
+        cyclic_seen: &mut HashSet<String>,
+        resolved: &mut Vec<String>,
+        resolved_seen: &mut HashSet<String>,
+    ) -> String {
+        if !source.contains("@include(") {
+            budget.total_bytes = budget.total_bytes.saturating_add(source.len());
+            return source.to_string();
+        }
+        let raw_ranges = find_raw_block_ranges(source);
+        let mut out = String::with_capacity(source.len());
+        let mut last_end = 0;
+
+        for caps in INCLUDE_RE.captures_iter(source) {
+            let m = caps.get(0).expect("full match");
+            if is_inside_ranges(m.start(), &raw_ranges) {
+                continue;
+            }
+            let slug = caps.get(1).expect("slug capture").as_str();
+            let literal = &source[last_end..m.start()];
+            budget.total_bytes = budget.total_bytes.saturating_add(literal.len());
+            out.push_str(literal);
+
+            if depth >= MAX_INCLUDE_DEPTH
+                || budget.total_includes >= MAX_INCLUDE_COUNT
+                || budget.total_bytes > MAX_INCLUDE_BYTES
+            {
+                last_end = m.end();
+                continue;
+            }
+
+            if !stack.insert(slug.to_string()) {
+                if cyclic_seen.insert(slug.to_string()) {
+                    cyclic.push(slug.to_string());
+                }
+                last_end = m.end();
+                continue;
+            }
+
+            budget.total_includes += 1;
+            if let Some(target_body) = resolver(slug) {
+                if resolved_seen.insert(slug.to_string()) {
+                    resolved.push(slug.to_string());
+                }
+                let expanded = walk_includes(
+                    &target_body,
+                    resolver,
+                    stack,
+                    budget,
+                    depth + 1,
+                    dangling,
+                    dangling_seen,
+                    cyclic,
+                    cyclic_seen,
+                    resolved,
+                    resolved_seen,
+                );
+                if out.len().saturating_add(expanded.len()) <= MAX_INCLUDE_BYTES {
+                    out.push_str(&expanded);
+                }
+            } else if dangling_seen.insert(slug.to_string()) {
+                dangling.push(slug.to_string());
+            }
+            stack.remove(slug);
+            last_end = m.end();
+        }
+        let tail = &source[last_end..];
+        budget.total_bytes = budget.total_bytes.saturating_add(tail.len());
+        if out.len().saturating_add(tail.len()) <= MAX_INCLUDE_BYTES {
+            out.push_str(tail);
+        }
+        out
+    }
+
+    let expanded = walk_includes(
+        body,
+        resolver,
+        &mut stack,
+        &mut budget,
+        0,
+        &mut dangling,
+        &mut dangling_seen,
+        &mut cyclic,
+        &mut cyclic_seen,
+        &mut resolved,
+        &mut resolved_seen,
+    );
+
+    let fast_tokens = estimate_tokens_fast(&expanded);
+    let declared_set: HashSet<&str> = declared.iter().map(|v| v.name.as_str()).collect();
+
+    let (syntax_error, undeclared_vars, unused_vars) = match extract_variables(&expanded) {
+        Ok(discovered) => {
+            let discovered_set: HashSet<&str> = discovered.iter().map(String::as_str).collect();
+            let undeclared: Vec<String> = discovered
+                .iter()
+                .filter(|v| !declared_set.contains(v.as_str()) && !is_builtin_var(v.as_str()))
+                .cloned()
+                .collect();
+
+            let mut unused = Vec::new();
+            let mut seen_unused = HashSet::new();
+            for spec in declared {
+                if !discovered_set.contains(spec.name.as_str())
+                    && seen_unused.insert(spec.name.as_str())
+                {
+                    unused.push(spec.name.clone());
+                }
+            }
+            (None, undeclared, unused)
+        }
+        Err(TemplateError::Render(err)) => {
+            let msg = if let Some(line) = err.line() {
+                format!("Line {line}: {err}")
+            } else {
+                err.to_string()
+            };
+            (Some(msg), Vec::new(), Vec::new())
+        }
+        Err(err) => (Some(err.to_string()), Vec::new(), Vec::new()),
+    };
+
+    TemplateHealthReport {
+        syntax_error,
+        dangling_includes: dangling,
+        cyclic_includes: cyclic,
+        undeclared_vars,
+        unused_vars,
+        fast_tokens,
+        resolved_includes: resolved,
+    }
+}
+
+/// Expands `@include(slug)` directives recursively with cycle, depth, count, and total-byte guards,
+/// skipping directives inside MiniJinja `{% raw %}...{% endraw %}` blocks (#41 Med#8).
 pub fn expand_includes(
     root_id: &str,
     source: &str,
@@ -180,11 +396,15 @@ fn expand_inner(
         return Ok(source.to_string());
     }
 
+    let raw_ranges = find_raw_block_ranges(source);
     let mut out = String::with_capacity(source.len());
     let mut last_end = 0;
 
     for caps in INCLUDE_RE.captures_iter(source) {
         let m = caps.get(0).expect("full match");
+        if is_inside_ranges(m.start(), &raw_ranges) {
+            continue;
+        }
         let slug = caps.get(1).expect("slug capture").as_str();
         let literal = &source[last_end..m.start()];
         budget.total_bytes = budget.total_bytes.saturating_add(literal.len());
@@ -928,8 +1148,85 @@ fn has_role_main_attr(attrs: &str) -> bool {
     lower.contains("role=\"main\"") || lower.contains("role='main'")
 }
 
+/// Attempts to find the closing `>` index of a valid HTML opening or closing tag starting at `start`
+/// (`bytes[start] == b'<'`). Returns `None` when `<` is a bare literal character in prose/code
+/// (e.g. `if a < b and it's fast`), preventing spurious quote entry from swallowing subsequent text (#41 Med#8).
+fn try_find_html_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let next = *bytes.get(start + 1)?;
+    if next == b'/' {
+        // Closing tag: `</tagname ...>` — must start with ASCII letter, never has quoted attributes.
+        if !bytes.get(start + 2).is_some_and(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        let mut j = start + 3;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b == b'>' {
+                return Some(j);
+            }
+            if b == b'<' || b == b'\n' || b == b'\r' {
+                return None;
+            }
+            j += 1;
+        }
+        return None;
+    }
+
+    if !next.is_ascii_alphabetic() {
+        return None;
+    }
+
+    // Scan tag name (`[A-Za-z][A-Za-z0-9:-]*`); must end at whitespace, `/`, or `>`.
+    let mut j = start + 2;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b':' || b == b'_' {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    let after_name = *bytes.get(j)?;
+    if after_name == b'>' {
+        return Some(j);
+    }
+    if !after_name.is_ascii_whitespace() && after_name != b'/' {
+        return None;
+    }
+
+    // Scan attributes until `>`. Only enter quote mode when `"` or `'` immediately follows `=`
+    // (ignoring whitespace), so apostrophes like `it's` in prose never trap the scanner.
+    let mut quote: Option<u8> = None;
+    let mut last_non_ws: u8 = 0;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+                last_non_ws = b;
+            }
+        } else {
+            if b == b'>' {
+                return Some(j);
+            }
+            if b == b'<' {
+                return None;
+            }
+            if (b == b'"' || b == b'\'') && last_non_ws == b'=' {
+                quote = Some(b);
+            }
+            if !b.is_ascii_whitespace() {
+                last_non_ws = b;
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Zero-dependency iterative state-machine HTML readable text extractor:
 /// - Zero recursion -> immune to deeply nested DOM stack overflow
+/// - Preserves bare literal `<` in prose/code (never enters attribute quotes on `it's`)
 /// - Prioritizes `<article>` > `<main>` / `[role="main"]` > `<body>` > document fallback
 /// - Skips `<script>`, `<style>`, `<noscript>`, `<nav>`, `<footer>`, `<header>`, `<aside>`, `<svg>`, `<head>`
 /// - Decodes standard & numeric HTML entities.
@@ -943,6 +1240,38 @@ pub fn extract_readable_html(html: &str) -> String {
     let mut article_depth: usize = 0;
     let mut main_tag_stack: Vec<String> = Vec::new();
     let mut body_depth: usize = 0;
+    let mut current_text = String::new();
+
+    let flush_text = |buf: &mut String,
+                      noise_empty: bool,
+                      art_d: usize,
+                      main_active: bool,
+                      body_d: usize,
+                      art_lines: &mut Vec<String>,
+                      m_lines: &mut Vec<String>,
+                      b_lines: &mut Vec<String>,
+                      fb_lines: &mut Vec<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        if noise_empty {
+            let decoded = decode_html_entities(buf);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                if art_d > 0 {
+                    art_lines.push(trimmed.to_string());
+                }
+                if main_active {
+                    m_lines.push(trimmed.to_string());
+                }
+                if body_d > 0 {
+                    b_lines.push(trimmed.to_string());
+                }
+                fb_lines.push(trimmed.to_string());
+            }
+        }
+        buf.clear();
+    };
 
     let bytes = html.as_bytes();
     let mut i = 0usize;
@@ -951,6 +1280,17 @@ pub fn extract_readable_html(html: &str) -> String {
         if bytes[i] == b'<' {
             // HTML comments: <!-- ... -->
             if html[i..].starts_with("<!--") {
+                flush_text(
+                    &mut current_text,
+                    noise_stack.is_empty(),
+                    article_depth,
+                    !main_tag_stack.is_empty(),
+                    body_depth,
+                    &mut article_lines,
+                    &mut main_lines,
+                    &mut body_lines,
+                    &mut fallback_lines,
+                );
                 if let Some(rel_end) = html[i + 4..].find("-->") {
                     i += 4 + rel_end + 3;
                 } else {
@@ -960,6 +1300,17 @@ pub fn extract_readable_html(html: &str) -> String {
             }
             // Doctype / CDATA / Processing instructions: <! ... > or <? ... >
             if bytes.get(i + 1).is_some_and(|&b| b == b'!' || b == b'?') {
+                flush_text(
+                    &mut current_text,
+                    noise_stack.is_empty(),
+                    article_depth,
+                    !main_tag_stack.is_empty(),
+                    body_depth,
+                    &mut article_lines,
+                    &mut main_lines,
+                    &mut body_lines,
+                    &mut fallback_lines,
+                );
                 if let Some(rel_gt) = html[i..].find('>') {
                     i += rel_gt + 1;
                 } else {
@@ -968,25 +1319,26 @@ pub fn extract_readable_html(html: &str) -> String {
                 continue;
             }
 
-            // Locate closing `>` respecting quoted attribute values
-            let mut j = i + 1;
-            let mut quote: Option<u8> = None;
-            while j < bytes.len() {
-                let b = bytes[j];
-                if let Some(q) = quote {
-                    if b == q {
-                        quote = None;
-                    }
-                } else if b == b'"' || b == b'\'' {
-                    quote = Some(b);
-                } else if b == b'>' {
-                    break;
+            let Some(j) = try_find_html_tag_end(bytes, i) else {
+                // Bare literal `<` in prose/code: keep as text without breaking the line!
+                if noise_stack.is_empty() {
+                    current_text.push('<');
                 }
-                j += 1;
-            }
-            if j >= bytes.len() {
-                break;
-            }
+                i += 1;
+                continue;
+            };
+
+            flush_text(
+                &mut current_text,
+                noise_stack.is_empty(),
+                article_depth,
+                !main_tag_stack.is_empty(),
+                body_depth,
+                &mut article_lines,
+                &mut main_lines,
+                &mut body_lines,
+                &mut fallback_lines,
+            );
 
             let raw_tag = html[i + 1..j].trim();
             i = j + 1;
@@ -1062,25 +1414,23 @@ pub fn extract_readable_html(html: &str) -> String {
                 .map(|rel| i + rel)
                 .unwrap_or(bytes.len());
             if noise_stack.is_empty() {
-                let raw_text = &html[i..next_lt];
-                let decoded = decode_html_entities(raw_text);
-                let trimmed = decoded.trim();
-                if !trimmed.is_empty() {
-                    if article_depth > 0 {
-                        article_lines.push(trimmed.to_string());
-                    }
-                    if !main_tag_stack.is_empty() {
-                        main_lines.push(trimmed.to_string());
-                    }
-                    if body_depth > 0 {
-                        body_lines.push(trimmed.to_string());
-                    }
-                    fallback_lines.push(trimmed.to_string());
-                }
+                current_text.push_str(&html[i..next_lt]);
             }
             i = next_lt;
         }
     }
+
+    flush_text(
+        &mut current_text,
+        noise_stack.is_empty(),
+        article_depth,
+        !main_tag_stack.is_empty(),
+        body_depth,
+        &mut article_lines,
+        &mut main_lines,
+        &mut body_lines,
+        &mut fallback_lines,
+    );
 
     let chosen = if !article_lines.is_empty() {
         article_lines
@@ -1094,18 +1444,15 @@ pub fn extract_readable_html(html: &str) -> String {
     chosen.join("\n")
 }
 
-/// Fetches a webpage over HTTP/HTTPS with strict SSRF hardening and extracts clean readable text locally:
-/// - Strict `url::Url` parsing (http/https only, no embedded credentials)
-/// - Disables automatic 3xx redirects (`redirect::Policy::none()`)
-/// - Resolves DNS and validates EVERY returned IP is public unicast (blocks loopback, RFC1918,
-///   cloud metadata `169.254.169.254`, CGNAT, ULA, IPv4-mapped IPv6, etc.)
-/// - Pins the validated `SocketAddr` via `ClientBuilder::resolve()` to prevent DNS rebinding
-/// - Validates HTTP 2xx + HTML/text Content-Type and caps streamed response at 2 MiB.
-pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> {
-    let parsed = Url::parse(raw_url).map_err(|e| TemplateError::InvalidUrl(e.to_string()))?;
+/// Validates a single URL hop against SSRF rules (http/https only, no embedded credentials,
+/// no forbidden internal hostnames, DNS lookup validating EVERY returned IP is public unicast)
+/// and returns all validated socket addresses ordered IPv4-first for dual-stack resilience (#41 High#8).
+async fn validate_and_resolve_url(
+    parsed: &Url,
+) -> Result<Option<(String, Vec<SocketAddr>)>, TemplateError> {
     match parsed.scheme() {
         "http" | "https" => {}
-        _ => return Err(TemplateError::UnsupportedUrlScheme(raw_url.to_string())),
+        _ => return Err(TemplateError::UnsupportedUrlScheme(parsed.to_string())),
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(TemplateError::BlockedUrlTarget(
@@ -1117,20 +1464,20 @@ pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> 
         .port_or_known_default()
         .ok_or_else(|| TemplateError::InvalidUrl("URL is missing port".to_string()))?;
 
-    let domain_pin: Option<(String, SocketAddr)> = match parsed.host() {
+    match parsed.host() {
         Some(Host::Ipv4(v4)) => {
             let ip = IpAddr::V4(v4);
             if !is_public_unicast_ip(ip) {
                 return Err(TemplateError::BlockedUrlTarget(ip.to_string()));
             }
-            None
+            Ok(None)
         }
         Some(Host::Ipv6(v6)) => {
             let ip = IpAddr::V6(v6);
             if !is_public_unicast_ip(ip) {
                 return Err(TemplateError::BlockedUrlTarget(ip.to_string()));
             }
-            None
+            Ok(None)
         }
         Some(Host::Domain(domain)) => {
             if is_forbidden_hostname(domain) {
@@ -1144,7 +1491,7 @@ pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> 
             .map_err(|_| TemplateError::Network(format!("DNS lookup timed out for {domain}")))?
             .map_err(|e| TemplateError::Network(format!("DNS lookup failed for {domain}: {e}")))?;
 
-            let addrs: Vec<SocketAddr> = lookup.collect();
+            let mut addrs: Vec<SocketAddr> = lookup.collect();
             if addrs.is_empty() {
                 return Err(TemplateError::Network(format!(
                     "DNS returned no addresses for {domain}"
@@ -1158,27 +1505,75 @@ pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> 
                     )));
                 }
             }
-            Some((domain.to_string(), addrs[0]))
+            // Prefer IPv4 addresses ahead of IPv6 so IPv4-only networks do not stall on dual-stack hosts,
+            // while still supplying EVERY validated address to `resolve_to_addrs`.
+            addrs.sort_by_key(|a| a.is_ipv6());
+            Ok(Some((domain.to_string(), addrs)))
         }
-        None => return Err(TemplateError::InvalidUrl("URL is missing host".to_string())),
-    };
-
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(12))
-        .user_agent("Inkant/0.1 (Local-First Prompt Manager)");
-    if let Some((domain, pinned_addr)) = domain_pin {
-        builder = builder.resolve(&domain, pinned_addr);
+        None => Err(TemplateError::InvalidUrl("URL is missing host".to_string())),
     }
-    let client = builder.build()?;
+}
 
-    let mut resp = client.get(parsed).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(TemplateError::HttpStatus(status.as_u16()));
+/// Fetches a webpage over HTTP/HTTPS with strict SSRF hardening and extracts clean readable text locally:
+/// - Strict `url::Url` parsing (http/https only, no embedded credentials)
+/// - Disables automatic redirects (`redirect::Policy::none()`) and runs a manual safe redirect loop
+///   up to 5 hops, re-running FULL URL/DNS/public-IP SSRF validation on EVERY hop (#41 High#8)
+/// - Resolves DNS, validates EVERY returned IP is public unicast, and pins ALL validated addresses
+///   via `ClientBuilder::resolve_to_addrs()` (solving dual-stack failures on IPv4-only networks)
+/// - Validates HTTP 2xx + HTML/text Content-Type and caps streamed response at 2 MiB.
+pub async fn fetch_url_readable(raw_url: &str) -> Result<String, TemplateError> {
+    let mut current_url =
+        Url::parse(raw_url).map_err(|e| TemplateError::InvalidUrl(e.to_string()))?;
+
+    let mut resp = None;
+    for hop in 0..=MAX_HTTP_REDIRECTS {
+        let domain_addrs = validate_and_resolve_url(&current_url).await?;
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(12))
+            .user_agent("Inkant/0.1 (Local-First Prompt Manager)");
+        if let Some((domain, addrs)) = domain_addrs {
+            builder = builder.resolve_to_addrs(&domain, &addrs);
+        }
+        let client = builder.build()?;
+
+        let candidate = client.get(current_url.clone()).send().await?;
+        let status = candidate.status();
+
+        if status.is_redirection() {
+            if hop >= MAX_HTTP_REDIRECTS {
+                return Err(TemplateError::Network(format!(
+                    "Too many redirects (exceeded maximum of {MAX_HTTP_REDIRECTS})"
+                )));
+            }
+            let Some(location) = candidate
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(TemplateError::HttpStatus(status.as_u16()));
+            };
+            current_url = current_url
+                .join(location.trim())
+                .map_err(|e| TemplateError::InvalidUrl(format!("Invalid redirect target: {e}")))?;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(TemplateError::HttpStatus(status.as_u16()));
+        }
+        resp = Some(candidate);
+        break;
     }
+
+    let mut resp = resp.ok_or_else(|| {
+        TemplateError::Network(format!(
+            "Too many redirects (exceeded maximum of {MAX_HTTP_REDIRECTS})"
+        ))
+    })?;
 
     if let Some(ct) = resp
         .headers()
@@ -1331,13 +1726,17 @@ pub fn render_full(
     render_core(root_id, source, ctx, resolver, true)
 }
 
-/// Exact BPE token counter backed by cached `tiktoken-rs` (`o200k_base`).
+/// Exact BPE token counter backed by cached `tiktoken-rs` (`o200k_base`) when the
+/// `exact-tokens` Cargo feature is enabled, smoothly falling back to [`estimate_tokens_fast`]
+/// when compiled without `exact-tokens` (#41 Opt#5).
 pub fn count_tokens_exact(text: &str) -> usize {
-    if let Some(bpe) = O200K_BPE.as_ref() {
-        bpe.encode_with_special_tokens(text).len()
-    } else {
-        estimate_tokens_fast(text)
+    #[cfg(feature = "exact-tokens")]
+    {
+        if let Some(bpe) = O200K_BPE.as_ref() {
+            return bpe.encode_with_special_tokens(text).len();
+        }
     }
+    estimate_tokens_fast(text)
 }
 
 /// Ultra-fast zero-allocation token estimation heuristic for keystroke-level UI updates.
@@ -1700,5 +2099,125 @@ mod tests {
         let utf8_bytes = "中".repeat(50_000);
         let decoded = decode_bounded_utf8(&utf8_bytes.as_bytes()[..MAX_FILE_INJECT_BYTES], true);
         assert!(!decoded.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn skips_includes_inside_raw_blocks_and_inspects_template_health() {
+        let lookup = |slug: &str| -> Option<String> {
+            match slug {
+                "good-rule" => Some("严格遵守 {{ extra_var }} 规范。".into()),
+                "cyc-a" => Some("A @include(cyc-b)".into()),
+                "cyc-b" => Some("B @include(cyc-a)".into()),
+                _ => None,
+            }
+        };
+
+        // `@include(does-not-exist)` inside `{% raw %}...{% endraw %}` MUST stay literal (#41 Med#8)
+        let raw_src =
+            "示例：{% raw %}使用 @include(does-not-exist) 组合{% endraw %}\n@include(good-rule)";
+        let expanded = expand_includes("root", raw_src, &lookup).expect("raw include skipped");
+        assert!(expanded.contains("@include(does-not-exist)"));
+        assert!(expanded.contains("严格遵守 {{ extra_var }} 规范。"));
+
+        let ctx = RenderContext {
+            variables: HashMap::from([("extra_var".into(), "Rust".into())]),
+            ..Default::default()
+        };
+        let rendered = render_fast("root", raw_src, &ctx, &lookup).expect("render raw ok");
+        assert!(rendered.text.contains("使用 @include(does-not-exist) 组合"));
+        assert!(rendered.text.contains("严格遵守 Rust 规范。"));
+
+        // inspect_template_health collects dangling, cyclic, undeclared, unused, and resolved includes
+        let declared = vec![
+            VariableSpec {
+                name: "used_var".into(),
+                label: None,
+                kind: "text".into(),
+                options: vec![],
+                default: None,
+                source: None,
+                remember: None,
+            },
+            VariableSpec {
+                name: "unused_var".into(),
+                label: None,
+                kind: "text".into(),
+                options: vec![],
+                default: None,
+                source: None,
+                remember: None,
+            },
+        ];
+        let body = concat!(
+            "{% raw %}@include(ignored-in-raw){% endraw %}\n",
+            "@include(good-rule)\n",
+            "@include(missing-one)\n",
+            "@include(cyc-a)\n",
+            "{{ used_var }} {{ undeclared_var }} {{ clipboard }} {{ git.diff }} {{ url.readable }}"
+        );
+        let report = inspect_template_health("root", body, &declared, &lookup);
+        assert!(report.syntax_error.is_none());
+        assert_eq!(report.dangling_includes, vec!["missing-one"]);
+        assert_eq!(report.cyclic_includes, vec!["cyc-a"]);
+        assert!(report.resolved_includes.contains(&"good-rule".to_string()));
+        assert_eq!(
+            report.undeclared_vars,
+            vec!["extra_var".to_string(), "undeclared_var".to_string()]
+        );
+        assert_eq!(report.unused_vars, vec!["unused_var".to_string()]);
+        assert!(report.fast_tokens > 0);
+
+        // Syntax error reporting includes line number without falsely flagging declared vars unused
+        let broken = inspect_template_health("root", "line1\n{{ unclosed", &declared, &lookup);
+        assert!(broken.syntax_error.is_some());
+        assert!(broken.unused_vars.is_empty());
+    }
+
+    #[test]
+    fn html_extractor_preserves_bare_less_than_and_apostrophes() {
+        let html = concat!(
+            "<html><body><article>",
+            "<p>Check if a < b and it's fast.</p>",
+            "<p>Also x<y and it's still visible.</p>",
+            "<p><a href=\"https://example.com/?a=1&gt;2\" title=\"x>y\">Quoted Link</a> works.</p>",
+            "<p>Final paragraph survives.</p>",
+            "</article></body></html>"
+        );
+        let extracted = extract_readable_html(html);
+        assert!(
+            extracted.contains("Check if a < b and it's fast."),
+            "bare `<` swallowed text: {extracted}"
+        );
+        assert!(
+            extracted.contains("Also x<y and it's still visible."),
+            "tight `<` swallowed text: {extracted}"
+        );
+        assert!(extracted.contains("Quoted Link"));
+        assert!(extracted.contains("Final paragraph survives."));
+    }
+
+    #[tokio::test]
+    async fn redirect_target_ssrf_validation_rejects_private_and_file_hops() {
+        let base = Url::parse("https://example.com/start").unwrap();
+        let rel = base.join("/docs/page").unwrap();
+        assert_eq!(rel.as_str(), "https://example.com/docs/page");
+
+        for evil_loc in [
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8080/",
+            "http://localhost/internal",
+            "file:///etc/passwd",
+        ] {
+            let hopped = base.join(evil_loc).unwrap();
+            let res = validate_and_resolve_url(&hopped).await;
+            assert!(
+                matches!(
+                    res,
+                    Err(TemplateError::BlockedUrlTarget(_) | TemplateError::UnsupportedUrlScheme(_))
+                ),
+                "expected SSRF block on redirect `{evil_loc}`, got {res:?}"
+            );
+        }
     }
 }

@@ -54,6 +54,7 @@ fn generate_2m_char_corpus(count: usize) -> Vec<PromptDoc> {
                     tags: vec!["Rust".into(), "性能".into(), format!("tag{}", i % 12)],
                     description: Some("Spike A 200万字压测语料".into()),
                     variables: vec![],
+                    pinned: false,
                 },
                 content_hash: blake3::hash(body.as_bytes()).to_hex().to_string(),
                 body,

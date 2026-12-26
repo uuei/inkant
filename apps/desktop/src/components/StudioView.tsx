@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  BarChart3,
   BookOpen,
   Code2,
+  CopyPlus,
   Cpu,
+  Eye,
   History,
   Layers,
   Moon,
@@ -11,8 +15,8 @@ import {
   Save,
   Search,
   Share2,
-  ShieldAlert,
   Sparkles,
+  Star,
   Sun,
   Terminal,
   Trash2,
@@ -20,13 +24,37 @@ import {
 } from "lucide-react";
 import { AiLabDrawer } from "./AiLabDrawer";
 import { AgentHubModal } from "./AgentHubModal";
+import { CommandPaletteModal, type PaletteCommand } from "./CommandPaletteModal";
 import { OnboardingPlayground } from "./OnboardingPlayground";
-import { PromptCodeEditor, type PromptCodeEditorHandle } from "./PromptCodeEditor";
+import {
+  PromptCodeEditor,
+  type CursorPosition,
+  type PromptCodeEditorHandle,
+} from "./PromptCodeEditor";
 import { ShareCardModal } from "./ShareCardModal";
+import { ShortcutCheatsheetModal } from "./ShortcutCheatsheetModal";
+import { StudioInspectorDrawer, type InspectorTab } from "./StudioInspectorDrawer";
+import { TelemetryHudBar } from "./TelemetryHudBar";
 import { TimeMachineModal } from "./TimeMachineModal";
+import { VariableMetaBar } from "./VariableMetaBar";
+import { VaultInsightsModal } from "./VaultInsightsModal";
 import { useTimedToast } from "../hooks/useTimedToast";
-import { estimateTokensFast, inkantApi, scanSensitiveLocal } from "../lib/bridge";
-import type { AssetKind, AssetSummary } from "../types";
+import {
+  estimateTokensFast,
+  extractTemplateVariablesLocal,
+  inkantApi,
+  redactSensitiveLocal,
+  scanSensitiveLocal,
+  type NormalizedQuickFix,
+} from "../lib/bridge";
+import { modKeyLabel, serializePromptDocToMarkdown } from "../lib/markdownPortable";
+import type {
+  AssetKind,
+  AssetSummary,
+  PromptHealthReport,
+  RenderResponse,
+  VariableSpec,
+} from "../types";
 
 interface StudioViewProps {
   assets: AssetSummary[];
@@ -40,8 +68,61 @@ interface StudioViewProps {
 interface DraftBaseline {
   title: string;
   alias: string;
+  kind: AssetKind;
+  pinned: boolean;
+  description: string;
   tags: string;
+  variablesJson: string;
   body: string;
+}
+
+type PendingNavigation =
+  | { type: "select-card"; id: string }
+  | { type: "back-spotlight" };
+
+function starterTemplateForKind(kind: AssetKind): {
+  title: string;
+  tags: string[];
+  description: string;
+  variables: VariableSpec[];
+  body: string;
+} {
+  switch (kind) {
+    case "persona":
+      return {
+        title: "新建专家角色 Persona",
+        tags: ["Persona"],
+        description: "可作为 System Prompt 或通过 @include(...) 复用的角色底座",
+        variables: [],
+        body: "你是一位经验丰富的领域专家：\n- 优先给出可验证的事实与权衡取舍；\n- 直接指出关键风险与最小落地路径。",
+      };
+    case "skill":
+      return {
+        title: "新建 Agent 技能包 SKILL.md",
+        tags: ["Agent", "Skill"],
+        description: "面向 Claude Code / Cursor 的标准 SKILL.md 执行流程",
+        variables: [],
+        body: "# Custom Agent Skill\n\n1. 先通读上下文并列出边界约束；\n2. 保持最小精确改动，完成后执行验证命令。",
+      };
+    case "rule":
+      return {
+        title: "新建工程规范 Rule",
+        tags: ["Rule", "规范"],
+        description: "可导出至 AGENTS.md / .cursorrules 或被 @include(...) 复用",
+        variables: [],
+        body: "## Engineering Rules\n- 先给结论或代码，再给必要解释；\n- 严禁编造未经核实的 API 或数据。",
+      };
+    default:
+      return {
+        title: "新建提示词卡片",
+        tags: ["新建"],
+        description: "点击右侧「AI 实验室」把大白话一键升级为专业模板",
+        variables: [
+          { name: "input", label: "输入内容", type: "textarea", options: [], source: "clipboard" },
+        ],
+        body: "请帮我完成以下任务：\n\n{{ input }}",
+      };
+  }
 }
 
 export function StudioView({
@@ -52,7 +133,8 @@ export function StudioView({
   onBackToSpotlight,
   onReloadAssets,
 }: StudioViewProps) {
-  const [kindFilter, setKindFilter] = useState<"all" | AssetKind | "playground">("all");
+  const [kindFilter, setKindFilter] = useState<"all" | "pinned" | AssetKind | "playground">("all");
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [devMode, setDevMode] = useState(false);
   const [rawSourceMode, setRawSourceMode] = useState(false);
   const [search, setSearch] = useState("");
@@ -60,29 +142,58 @@ export function StudioView({
     initialAssetTarget?.id ?? assets[0]?.doc.frontmatter.id ?? "code-review",
   );
 
+  // Full editable card drafts (fixing #39 P0-3 & #41 High#6)
+  const [draftsForId, setDraftsForId] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
   const [aliasDraft, setAliasDraft] = useState("");
+  const [kindDraft, setKindDraft] = useState<AssetKind>("prompt");
+  const [pinnedDraft, setPinnedDraft] = useState(false);
+  const [descriptionDraft, setDescriptionDraft] = useState("");
   const [tagsDraft, setTagsDraft] = useState("");
+  const [variablesDraft, setVariablesDraft] = useState<VariableSpec[]>([]);
   const [bodyDraft, setBodyDraft] = useState("");
   const [savedBaseline, setSavedBaseline] = useState<DraftBaseline>({
     title: "",
     alias: "",
+    kind: "prompt",
+    pinned: false,
+    description: "",
     tags: "",
+    variablesJson: "[]",
     body: "",
   });
+
   const [saving, setSaving] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
+  const [milestoneOpen, setMilestoneOpen] = useState(false);
+  const [milestoneLabel, setMilestoneLabel] = useState("");
+  const [includePickerOpen, setIncludePickerOpen] = useState(false);
 
+  // Right mutually-exclusive drawer slot: AI Lab vs Studio Inspector
   const [aiLabOpen, setAiLabOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("preview");
+
+  // Modals
   const [timeMachineOpen, setTimeMachineOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
   const [agentHubOpen, setAgentHubOpen] = useState(false);
+  const [insightsOpen, setInsightsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+
+  // Live telemetry, inspector preview & linter state
+  const [cursorPos, setCursorPos] = useState<CursorPosition>({ line: 1, col: 1 });
+  const [healthReport, setHealthReport] = useState<PromptHealthReport | null>(null);
+  const [previewVarValues, setPreviewVarValues] = useState<Record<string, string>>({});
+  const [previewRender, setPreviewRender] = useState<RenderResponse | null>(null);
+  const [previewRenderError, setPreviewRenderError] = useState<string | null>(null);
 
   const { toast: saveToast, showToast } = useTimedToast(2400);
   const editorRef = useRef<PromptCodeEditorHandle | null>(null);
 
-  // Follow external select-asset events from Spotlight / Tauri (including repeated same-ID selection via nonce)
   useEffect(() => {
     if (initialAssetTarget?.id) {
       setSelectedId(initialAssetTarget.id);
@@ -90,27 +201,61 @@ export function StudioView({
     }
   }, [initialAssetTarget]);
 
+  const topTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const a of assets) {
+      for (const t of a.doc.frontmatter.tags) {
+        counts.set(t, (counts.get(t) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([tag, count]) => ({ tag, count }));
+  }, [assets]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return assets.filter((a) => {
-      const fm = a.doc.frontmatter;
-      if (kindFilter !== "all" && kindFilter !== "playground" && fm.kind !== kindFilter) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        fm.title.toLowerCase().includes(q) ||
-        (fm.alias ?? "").toLowerCase().includes(q) ||
-        fm.tags.some((t) => t.toLowerCase().includes(q)) ||
-        a.doc.body.toLowerCase().includes(q)
-      );
-    });
-  }, [assets, kindFilter, search]);
+    return assets
+      .filter((a) => {
+        const fm = a.doc.frontmatter;
+        if (kindFilter === "pinned" && !fm.pinned) return false;
+        if (
+          kindFilter !== "all" &&
+          kindFilter !== "pinned" &&
+          kindFilter !== "playground" &&
+          fm.kind !== kindFilter
+        ) {
+          return false;
+        }
+        if (tagFilter && !fm.tags.some((t) => t.toLowerCase() === tagFilter.toLowerCase())) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          fm.title.toLowerCase().includes(q) ||
+          (fm.alias ?? "").toLowerCase().includes(q) ||
+          fm.tags.some((t) => t.toLowerCase().includes(q)) ||
+          (fm.description ?? "").toLowerCase().includes(q) ||
+          a.doc.body.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => Number(Boolean(b.doc.frontmatter.pinned)) - Number(Boolean(a.doc.frontmatter.pinned)));
+  }, [assets, kindFilter, tagFilter, search]);
 
-  const active = useMemo(
-    () => assets.find((a) => a.doc.frontmatter.id === selectedId) ?? filtered[0] ?? assets[0] ?? null,
-    [assets, filtered, selectedId],
-  );
+  const hasActiveFilter =
+    search.trim().length > 0 ||
+    tagFilter !== null ||
+    (kindFilter !== "all" && kindFilter !== "playground");
+
+  // Do NOT silently display a non-matching card when filter yields 0 hits (#41 Med#2)
+  const active = useMemo(() => {
+    if (hasActiveFilter && filtered.length === 0) return null;
+    const exactInFiltered = filtered.find((a) => a.doc.frontmatter.id === selectedId);
+    if (exactInFiltered) return exactInFiltered;
+    if (filtered.length > 0) return filtered[0];
+    return assets.find((a) => a.doc.frontmatter.id === selectedId) ?? assets[0] ?? null;
+  }, [assets, filtered, hasActiveFilter, selectedId]);
 
   const activeId = active?.doc.frontmatter.id ?? null;
   const activeRef = useRef(active);
@@ -118,67 +263,200 @@ export function StudioView({
   const activeIdRef = useRef(activeId);
   activeIdRef.current = activeId;
 
-  // Reset editor drafts ONLY when switching to a different card ID,
-  // so reloading assets after import/pack install NEVER clobbers unsaved edits.
+  // Reset drafts cleanly when switching card ID
   useEffect(() => {
     const current = activeRef.current;
     setConfirmDeleteId(null);
+    setIncludePickerOpen(false);
+    setMilestoneOpen(false);
+    setCursorPos({ line: 1, col: 1 });
     if (!current) {
+      setDraftsForId(null);
       setTitleDraft("");
       setAliasDraft("");
+      setKindDraft("prompt");
+      setPinnedDraft(false);
+      setDescriptionDraft("");
       setTagsDraft("");
+      setVariablesDraft([]);
       setBodyDraft("");
-      setSavedBaseline({ title: "", alias: "", tags: "", body: "" });
+      setPreviewVarValues({});
+      setSavedBaseline({
+        title: "",
+        alias: "",
+        kind: "prompt",
+        pinned: false,
+        description: "",
+        tags: "",
+        variablesJson: "[]",
+        body: "",
+      });
       return;
     }
+    const fm = current.doc.frontmatter;
+    const nextVars = structuredClone(fm.variables ?? []);
     const nextBaseline: DraftBaseline = {
-      title: current.doc.frontmatter.title,
-      alias: current.doc.frontmatter.alias ?? "",
-      tags: current.doc.frontmatter.tags.join(", "),
+      title: fm.title,
+      alias: fm.alias ?? "",
+      kind: fm.kind,
+      pinned: Boolean(fm.pinned),
+      description: fm.description ?? "",
+      tags: fm.tags.join(", "),
+      variablesJson: JSON.stringify(nextVars),
       body: current.doc.body,
     };
+    setDraftsForId(fm.id);
     setTitleDraft(nextBaseline.title);
     setAliasDraft(nextBaseline.alias);
+    setKindDraft(nextBaseline.kind);
+    setPinnedDraft(nextBaseline.pinned);
+    setDescriptionDraft(nextBaseline.description);
     setTagsDraft(nextBaseline.tags);
+    setVariablesDraft(nextVars);
     setBodyDraft(nextBaseline.body);
     setSavedBaseline(nextBaseline);
+
+    // Seed preview variables from defaults
+    const initPreview: Record<string, string> = {};
+    for (const v of extractTemplateVariablesLocal(current.doc.body, nextVars)) {
+      initPreview[v.name] = v.default ?? "";
+    }
+    setPreviewVarValues(initPreview);
   }, [activeId]);
 
+  // Avoid flashing previous card's body during the render frame before useEffect runs (#41 Med#3)
+  const effectiveBody =
+    active && draftsForId === active.doc.frontmatter.id ? bodyDraft : (active?.doc.body ?? "");
+
   const isDirty = useMemo(() => {
-    if (!active) return false;
+    if (!active || draftsForId !== active.doc.frontmatter.id) return false;
     return (
       titleDraft !== savedBaseline.title ||
       aliasDraft !== savedBaseline.alias ||
+      kindDraft !== savedBaseline.kind ||
+      pinnedDraft !== savedBaseline.pinned ||
+      descriptionDraft !== savedBaseline.description ||
       tagsDraft !== savedBaseline.tags ||
+      JSON.stringify(variablesDraft) !== savedBaseline.variablesJson ||
       bodyDraft !== savedBaseline.body
     );
-  }, [active, titleDraft, aliasDraft, tagsDraft, bodyDraft, savedBaseline]);
+  }, [
+    active,
+    draftsForId,
+    titleDraft,
+    aliasDraft,
+    kindDraft,
+    pinnedDraft,
+    descriptionDraft,
+    tagsDraft,
+    variablesDraft,
+    bodyDraft,
+    savedBaseline,
+  ]);
 
-  const tokens = useMemo(() => estimateTokensFast(bodyDraft), [bodyDraft]);
-  const findings = useMemo(() => scanSensitiveLocal(bodyDraft), [bodyDraft]);
+  // Duplicate alias live conflict check (#41 Med#2)
+  const aliasConflictCard = useMemo(() => {
+    const clean = aliasDraft.trim().toLowerCase();
+    if (!clean || !active) return null;
+    return (
+      assets.find(
+        (a) =>
+          a.doc.frontmatter.id !== active.doc.frontmatter.id &&
+          (a.doc.frontmatter.alias ?? "").trim().toLowerCase() === clean,
+      ) ?? null
+    );
+  }, [aliasDraft, active, assets]);
 
-  // Pre-substitute declared variable defaults for Arena / Few-Shot testing
-  const renderedForLab = useMemo(() => {
-    if (!active) return bodyDraft;
-    const defaults = new Map<string, string>();
-    for (const v of active.resolved_variables) {
-      if (v.default) defaults.set(v.name, v.default);
+  const resolvedVarsForDraft = useMemo(
+    () => extractTemplateVariablesLocal(effectiveBody, variablesDraft),
+    [effectiveBody, variablesDraft],
+  );
+
+  const tokens = useMemo(() => estimateTokensFast(effectiveBody), [effectiveBody]);
+  const findings = useMemo(() => scanSensitiveLocal(effectiveBody), [effectiveBody]);
+
+  // Live Prompt Health Linter (150ms debounce)
+  useEffect(() => {
+    if (!active) {
+      setHealthReport(null);
+      return;
     }
-    if (defaults.size === 0) return bodyDraft;
-    return bodyDraft.replace(/\{\{\s*([^}\n|]+?)\s*(?:\|[^}\n]+)?\}\}/g, (full, name: string) => {
-      const val = defaults.get(name.trim());
-      return val !== undefined ? val : full;
-    });
-  }, [active, bodyDraft]);
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void inkantApi
+        .lintPromptHealth({
+          id: active.doc.frontmatter.id,
+          body: effectiveBody,
+          variables: variablesDraft,
+        })
+        .then((report) => {
+          if (!cancelled) setHealthReport(report);
+        })
+        .catch(() => {
+          // ignore transient lint error
+        });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [active, effectiveBody, variablesDraft]);
+
+  // Live Rendered Prompt (with real @include expansion & preview vars — feeds BOTH Inspector & AI Lab!)
+  useEffect(() => {
+    if (!active) {
+      setPreviewRender(null);
+      setPreviewRenderError(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void inkantApi
+        .renderPrompt({
+          id: active.doc.frontmatter.id,
+          body: effectiveBody,
+          variables: previewVarValues,
+          clipboard: previewVarValues.code ?? previewVarValues.draft ?? previewVarValues.input ?? "",
+        })
+        .then((res) => {
+          if (!cancelled) {
+            setPreviewRender(res);
+            setPreviewRenderError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setPreviewRender(null);
+            setPreviewRenderError(String(err));
+          }
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [active, effectiveBody, previewVarValues]);
+
+  const parsedTagsDraft = useMemo(
+    () =>
+      tagsDraft
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [tagsDraft],
+  );
 
   const handleSave = useCallback(
-    async (bodyOverride?: string, snapshotLabel?: string, expectedAssetId?: string) => {
+    async (
+      bodyOverride?: string,
+      snapshotLabel?: string,
+      expectedAssetId?: string,
+    ): Promise<boolean> => {
       const current = activeRef.current;
-      if (!current) return;
+      if (!current) return false;
       const targetId = current.doc.frontmatter.id;
       if (expectedAssetId && expectedAssetId !== targetId) {
-        // Card switched before async callback fired — refuse cross-card overwrite
-        return;
+        return false;
       }
 
       const nextTitle = titleDraft.trim() || current.doc.frontmatter.title;
@@ -187,7 +465,11 @@ export function StudioView({
         .split(/[,，]/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const nextTagsStr = nextTags.join(", ");
+      const nextDesc = descriptionDraft.trim() || null;
       const nextBody = bodyOverride ?? bodyDraft;
+      const nextVars = variablesDraft.filter((v) => v.name.trim().length > 0);
+      const nextVarsJson = JSON.stringify(nextVars);
 
       setSaving(true);
       try {
@@ -195,79 +477,155 @@ export function StudioView({
           id: targetId,
           title: nextTitle,
           alias: nextAlias,
-          kind: current.doc.frontmatter.kind,
+          kind: kindDraft,
+          pinned: pinnedDraft,
           tags: nextTags,
-          description: current.doc.frontmatter.description,
-          variables: current.doc.frontmatter.variables,
+          description: nextDesc,
+          variables: nextVars,
           body: nextBody,
           snapshot_label: snapshotLabel ?? null,
         });
 
+        // Sync normalized draft values back to match savedBaseline — squashes #41 High#6 forever!
         if (activeIdRef.current === targetId) {
+          setTitleDraft(nextTitle);
+          setAliasDraft(nextAlias ?? "");
+          setTagsDraft(nextTagsStr);
+          setDescriptionDraft(nextDesc ?? "");
+          setVariablesDraft(nextVars);
           if (bodyOverride !== undefined) setBodyDraft(bodyOverride);
           setSavedBaseline({
             title: nextTitle,
             alias: nextAlias ?? "",
-            tags: nextTags.join(", "),
+            kind: kindDraft,
+            pinned: pinnedDraft,
+            description: nextDesc ?? "",
+            tags: nextTagsStr,
+            variablesJson: nextVarsJson,
             body: nextBody,
           });
         }
         await onReloadAssets();
         showToast("已原子写入本地 Markdown 并留存时光机快照", "ok");
+        return true;
       } catch (err) {
         showToast(`保存失败：${String(err)}`, "error", 3200);
+        return false;
       } finally {
         setSaving(false);
       }
     },
-    [titleDraft, aliasDraft, tagsDraft, bodyDraft, onReloadAssets, showToast],
+    [
+      titleDraft,
+      aliasDraft,
+      kindDraft,
+      pinnedDraft,
+      descriptionDraft,
+      tagsDraft,
+      variablesDraft,
+      bodyDraft,
+      onReloadAssets,
+      showToast,
+    ],
   );
 
-  // Global Ctrl+S / Cmd+S shortcut inside Studio
-  useEffect(() => {
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        e.key.toLowerCase() === "s" &&
-        !e.isComposing &&
-        e.keyCode !== 229
-      ) {
-        if (timeMachineOpen || shareOpen || agentHubOpen || kindFilter === "playground") return;
-        e.preventDefault();
-        void handleSave();
+  const requestNavigate = useCallback(
+    (nav: PendingNavigation) => {
+      if (isDirty) {
+        setPendingNav(nav);
+        return;
       }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSave, timeMachineOpen, shareOpen, agentHubOpen, kindFilter]);
+      if (nav.type === "select-card") setSelectedId(nav.id);
+      else onBackToSpotlight();
+    },
+    [isDirty, onBackToSpotlight],
+  );
 
-  const handleCreateNew = async () => {
-    const id = `prompt-${Date.now().toString(36)}`;
+  const executePendingNav = useCallback(
+    (nav: PendingNavigation) => {
+      setPendingNav(null);
+      if (nav.type === "select-card") setSelectedId(nav.id);
+      else onBackToSpotlight();
+    },
+    [onBackToSpotlight],
+  );
+
+  const handleCreateNew = useCallback(async () => {
+    const targetKind: AssetKind =
+      kindFilter === "skill" || kindFilter === "rule" || kindFilter === "persona"
+        ? kindFilter
+        : "prompt";
+    const tmpl = starterTemplateForKind(targetKind);
+    const id = `${targetKind}-${Date.now().toString(36)}`;
     try {
       await inkantApi.saveAsset({
         id,
-        title: "新建提示词卡片",
+        title: tmpl.title,
         alias: null,
-        kind:
-          kindFilter === "skill" || kindFilter === "rule" || kindFilter === "persona"
-            ? kindFilter
-            : "prompt",
-        tags: ["新建"],
-        description: "点击右侧「AI 炼丹」把大白话一键升级为专业模板",
-        variables: [
-          { name: "input", label: "输入内容", type: "textarea", options: [], source: "clipboard" },
-        ],
-        body: "请帮我完成以下任务：\n\n{{ input }}",
+        kind: targetKind,
+        pinned: false,
+        tags: tmpl.tags,
+        description: tmpl.description,
+        variables: tmpl.variables,
+        body: tmpl.body,
         snapshot_label: "创建卡片",
       });
       await onReloadAssets();
+      // Clear active search/tag filters so the new card is never hidden (#41 Med#2)
+      setSearch("");
+      setTagFilter(null);
+      if (kindFilter === "playground" || kindFilter === "pinned") {
+        setKindFilter("all");
+      }
       setSelectedId(id);
-      if (kindFilter === "playground") setKindFilter("all");
       showToast("已新建卡片并自动聚焦", "ok");
     } catch (err) {
       showToast(`新建卡片失败：${String(err)}`, "error", 3200);
     }
-  };
+  }, [kindFilter, onReloadAssets, showToast]);
+
+  const handleDuplicateActive = useCallback(async () => {
+    const current = activeRef.current;
+    if (!current) return;
+    let suffix = "copy";
+    let candidate = `${current.doc.frontmatter.id}-${suffix}`;
+    let n = 2;
+    while (assets.some((a) => a.doc.frontmatter.id === candidate)) {
+      candidate = `${current.doc.frontmatter.id}-copy-${n}`;
+      n += 1;
+    }
+    try {
+      await inkantApi.saveAsset({
+        id: candidate,
+        title: `${titleDraft.trim() || current.doc.frontmatter.title} (副本)`,
+        alias: null,
+        kind: kindDraft,
+        pinned: false,
+        tags: parsedTagsDraft,
+        description: descriptionDraft.trim() || null,
+        variables: structuredClone(variablesDraft),
+        body: bodyDraft,
+        snapshot_label: `复制自 ${current.doc.frontmatter.id}`,
+      });
+      await onReloadAssets();
+      setSearch("");
+      setTagFilter(null);
+      setSelectedId(candidate);
+      showToast(`已克隆新卡片 ${candidate}`, "ok");
+    } catch (err) {
+      showToast(`复制卡片失败：${String(err)}`, "error", 3200);
+    }
+  }, [
+    assets,
+    bodyDraft,
+    descriptionDraft,
+    kindDraft,
+    onReloadAssets,
+    parsedTagsDraft,
+    showToast,
+    titleDraft,
+    variablesDraft,
+  ]);
 
   const handleDeleteActive = async () => {
     if (!active || deleting) return;
@@ -290,6 +648,142 @@ export function StudioView({
     }
   };
 
+  const toggleAiLab = useCallback(() => {
+    setAiLabOpen((prev) => {
+      const next = !prev;
+      if (next) setInspectorOpen(false);
+      return next;
+    });
+  }, []);
+
+  const toggleInspector = useCallback((forcedTab?: InspectorTab) => {
+    if (forcedTab) {
+      setInspectorTab(forcedTab);
+      setInspectorOpen(true);
+      setAiLabOpen(false);
+      return;
+    }
+    setInspectorOpen((prev) => {
+      const next = !prev;
+      if (next) setAiLabOpen(false);
+      return next;
+    });
+  }, []);
+
+  const handleApplyQuickFix = useCallback(
+    (fix: NormalizedQuickFix) => {
+      if (fix.kind === "add_undeclared_var") {
+        setVariablesDraft((prev) =>
+          prev.some((v) => v.name === fix.varName)
+            ? prev
+            : [
+                ...prev,
+                {
+                  name: fix.varName,
+                  label: fix.varName,
+                  type: "text",
+                  options: [],
+                  default: "",
+                  source: null,
+                  remember: true,
+                },
+              ],
+        );
+        showToast(`已一键收录变量 {{ ${fix.varName} }}，按 Ctrl+S 保存`, "ok");
+      } else if (fix.kind === "remove_unused_var") {
+        setVariablesDraft((prev) => prev.filter((v) => v.name !== fix.varName));
+        showToast(`已清理未使用变量 ${fix.varName}`, "ok");
+      } else if (fix.kind === "redact_sensitive") {
+        setBodyDraft((prev) => redactSensitiveLocal(prev));
+        showToast("已将正文敏感信息替换为 [REDACTED:*]", "ok");
+      } else if (fix.kind === "append_output_contract") {
+        setBodyDraft((prev) =>
+          prev.includes("## 输出约束")
+            ? prev
+            : `${prev.trimEnd()}\n\n## 输出约束\n- 先给核心结论或可直接使用的成品；\n- 保持精炼克制，禁止空洞客套。`,
+        );
+        showToast("已追加标准输出约束模块", "ok");
+      }
+    },
+    [showToast],
+  );
+
+  // Full Studio keyboard workflow (#39 P0-2)
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+
+      if (key === "k" && !e.shiftKey) {
+        e.preventDefault();
+        setShortcutsOpen(false);
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+
+      if (
+        timeMachineOpen ||
+        shareOpen ||
+        agentHubOpen ||
+        insightsOpen ||
+        paletteOpen ||
+        shortcutsOpen ||
+        kindFilter === "playground"
+      ) {
+        return;
+      }
+
+      if (key === "s" && e.shiftKey) {
+        e.preventDefault();
+        if (activeRef.current) {
+          setMilestoneLabel(`里程碑 ${new Date().toLocaleDateString("zh-CN")}`);
+          setMilestoneOpen(true);
+        }
+      } else if (key === "s") {
+        e.preventDefault();
+        void handleSave();
+      } else if (key === "n" && !e.shiftKey) {
+        e.preventDefault();
+        void handleCreateNew();
+      } else if (key === "d" && !e.shiftKey) {
+        e.preventDefault();
+        void handleDuplicateActive();
+      } else if (key === "p" && !e.shiftKey) {
+        e.preventDefault();
+        toggleInspector();
+      } else if (key === "l" && !e.shiftKey) {
+        e.preventDefault();
+        toggleAiLab();
+      } else if (key === "h" && !e.shiftKey) {
+        e.preventDefault();
+        if (activeRef.current) setTimeMachineOpen(true);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    agentHubOpen,
+    handleCreateNew,
+    handleDuplicateActive,
+    handleSave,
+    insightsOpen,
+    kindFilter,
+    paletteOpen,
+    shareOpen,
+    shortcutsOpen,
+    timeMachineOpen,
+    toggleAiLab,
+    toggleInspector,
+  ]);
+
   const insertChip = (snippet: string) => {
     if (!rawSourceMode && editorRef.current) {
       editorRef.current.insertAtCursor(snippet);
@@ -300,483 +794,1020 @@ export function StudioView({
     );
   };
 
-  const rawMarkdownPreview = active
-    ? `---\nid: ${active.doc.frontmatter.id}\ntitle: ${titleDraft}\nalias: ${aliasDraft || "null"}\nkind: ${active.doc.frontmatter.kind}\ntags: [${tagsDraft}]\n---\n\n${bodyDraft}`
-    : "";
+  // Complete YAML raw Markdown preview (#39 P0-3)
+  const rawMarkdownPreview = useMemo(() => {
+    if (!active) return "";
+    return serializePromptDocToMarkdown({
+      id: active.doc.frontmatter.id,
+      title: titleDraft || active.doc.frontmatter.title,
+      alias: aliasDraft.trim() || null,
+      kind: kindDraft,
+      tags: parsedTagsDraft,
+      description: descriptionDraft.trim() || null,
+      pinned: pinnedDraft,
+      variables: variablesDraft,
+      body: effectiveBody,
+    });
+  }, [
+    active,
+    aliasDraft,
+    descriptionDraft,
+    effectiveBody,
+    kindDraft,
+    parsedTagsDraft,
+    pinnedDraft,
+    titleDraft,
+    variablesDraft,
+  ]);
+
+  const includeCandidates = useMemo(
+    () => assets.filter((a) => a.doc.frontmatter.id !== activeId),
+    [assets, activeId],
+  );
+
+  const mod = modKeyLabel();
+  const rightDrawerOpen = aiLabOpen || inspectorOpen;
+
+  const paletteCommands = useMemo<PaletteCommand[]>(
+    () => [
+      {
+        id: "new-card",
+        label: "新建提示词卡片",
+        group: "新建",
+        shortcut: `${mod}+N`,
+        keywords: "new create 新建",
+        action: () => void handleCreateNew(),
+      },
+      {
+        id: "dup-card",
+        label: "克隆复制当前卡片",
+        group: "卡片",
+        shortcut: `${mod}+D`,
+        keywords: "duplicate clone 复制",
+        action: () => void handleDuplicateActive(),
+      },
+      {
+        id: "toggle-pin",
+        label: pinnedDraft ? "取消置顶当前卡片" : "置顶当前卡片",
+        group: "卡片",
+        keywords: "pin star 置顶",
+        action: () => setPinnedDraft((p) => !p),
+      },
+      {
+        id: "toggle-inspector",
+        label: "开关实时试填预览 / 成本 / 体检抽屉",
+        group: "面板",
+        shortcut: `${mod}+P`,
+        keywords: "preview lint cost 预览 体检",
+        action: () => toggleInspector(),
+      },
+      {
+        id: "toggle-ai-lab",
+        label: "开关 AI 实验室（炼丹 & 并发赛马）",
+        group: "面板",
+        shortcut: `${mod}+L`,
+        keywords: "ai lab arena polish 炼丹 比武",
+        action: () => toggleAiLab(),
+      },
+      {
+        id: "open-time-machine",
+        label: "打开历史时光机（红绿 Diff）",
+        group: "工具",
+        shortcut: `${mod}+H`,
+        keywords: "history snapshot 时光机",
+        action: () => active && setTimeMachineOpen(true),
+      },
+      {
+        id: "open-share",
+        label: "打开工艺分享卡片（5 皮肤导出）",
+        group: "工具",
+        keywords: "share card svg png 分享",
+        action: () => active && setShareOpen(true),
+      },
+      {
+        id: "open-agent-hub",
+        label: "打开连接 AI 助手 & 生态中心",
+        group: "生态",
+        keywords: "mcp agent hub import pack",
+        action: () => setAgentHubOpen(true),
+      },
+      {
+        id: "open-insights",
+        label: "打开 Vault 本地统计 & JSON 备份恢复",
+        group: "数据",
+        keywords: "stats backup restore 统计 备份",
+        action: () => setInsightsOpen(true),
+      },
+      {
+        id: "toggle-theme",
+        label: dark ? "切换为暖宣纸（浅色）主题" : "切换为午夜石墨黑曜（暗色）主题",
+        group: "外观",
+        keywords: "theme dark light 主题",
+        action: onToggleDark,
+      },
+      {
+        id: "back-spotlight",
+        label: "返回 Spotlight 瞬发悬浮窗",
+        group: "导航",
+        keywords: "spotlight 悬浮窗",
+        action: () => requestNavigate({ type: "back-spotlight" }),
+      },
+      {
+        id: "open-shortcuts",
+        label: "查看快捷键图鉴",
+        group: "帮助",
+        shortcut: `${mod}/`,
+        keywords: "shortcut keymap 快捷键",
+        action: () => setShortcutsOpen(true),
+      },
+    ],
+    [
+      active,
+      dark,
+      handleCreateNew,
+      handleDuplicateActive,
+      mod,
+      onToggleDark,
+      pinnedDraft,
+      requestNavigate,
+      toggleAiLab,
+      toggleInspector,
+    ],
+  );
 
   return (
-    <div data-testid="studio-view" className="relative flex h-full w-full overflow-hidden">
-      {/* Left Navigation Rail (L1 clean by default + L3 Developer/Agent switch) */}
-      <aside
-        className="flex w-52 shrink-0 flex-col border-r p-3 lg:w-56"
-        style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-surface)" }}
-      >
-        <div className="mb-4 flex items-center justify-between px-1.5">
-          <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500 font-bold text-black">
-              墨
+    <div
+      data-testid="studio-view"
+      className="relative flex h-full w-full flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--ink-surface-0)" }}
+    >
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left Navigation Rail (184px compact / 220px widescreen) */}
+        <aside
+          className="flex w-[184px] shrink-0 flex-col border-r p-2.5 lg:w-[220px]"
+          style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-surface-1)" }}
+        >
+          {/* Matte Engraved Brand Seal */}
+          <div className="mb-3 flex items-center justify-between px-1">
+            <div className="flex items-center gap-2">
+              <div
+                className="flex h-7 w-7 items-center justify-center rounded-[6px] border text-sm font-extrabold"
+                style={{
+                  backgroundColor: "var(--ink-accent)",
+                  borderColor: "var(--ink-accent-hover)",
+                  color: "var(--ink-accent-on)",
+                  boxShadow: "inset 0 1px 0 rgba(255,255,255,0.28)",
+                }}
+              >
+                墨
+              </div>
+              <div>
+                <div className="text-[13px] font-bold leading-tight tracking-tight">Inkant</div>
+                <div className="font-mono text-[9.5px]" style={{ color: "var(--ink-fg-faint)" }}>
+                  LOCAL · RUST
+                </div>
+              </div>
             </div>
-            <div>
-              <div className="text-sm font-bold leading-tight">Inkant</div>
-              <div className="text-[10px] opacity-60">Local-First · Rust</div>
-            </div>
+            <button
+              type="button"
+              onClick={onToggleDark}
+              className="ink-btn p-1.5"
+              aria-label="切换主题"
+              title="切换暗/浅主题"
+            >
+              {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            </button>
           </div>
+
           <button
             type="button"
-            onClick={onToggleDark}
-            className="rounded-lg border p-1.5 opacity-75 hover:opacity-100"
-            style={{ borderColor: "var(--ink-border)" }}
-            aria-label="切换主题"
+            data-testid="back-to-spotlight-btn"
+            onClick={() => requestNavigate({ type: "back-spotlight" })}
+            className="ink-btn mb-2.5 justify-between px-2 py-1.5 text-xs font-medium"
+            style={{ backgroundColor: "var(--ink-surface-2)" }}
           >
-            {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Search className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-accent-fg)" }} />
+              <span className="whitespace-nowrap lg:hidden">瞬发窗</span>
+              <span className="hidden whitespace-nowrap lg:inline">瞬发悬浮窗</span>
+            </span>
+            <kbd className="ink-kbd shrink-0 text-[9.5px]">Alt+Space</kbd>
           </button>
-        </div>
 
-        <button
-          type="button"
-          data-testid="back-to-spotlight-btn"
-          onClick={onBackToSpotlight}
-          className="mb-3 flex items-center justify-between rounded-xl border px-3 py-2 text-xs font-medium transition hover:border-amber-500 hover:text-amber-700 dark:hover:text-amber-400"
-          style={{ borderColor: "var(--ink-border)" }}
-        >
-          <span className="flex items-center gap-1.5">
-            <Search className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400" />
-            瞬发悬浮窗
-          </span>
-          <kbd className="font-mono text-[10px] opacity-65">Alt+Space</kbd>
-        </button>
+          <nav className="space-y-0.5 text-xs">
+            {[
+              { id: "all", label: "全部卡片", icon: Layers, count: assets.length },
+              {
+                id: "pinned",
+                label: "已置顶",
+                icon: Star,
+                count: assets.filter((a) => Boolean(a.doc.frontmatter.pinned)).length,
+              },
+              {
+                id: "prompt",
+                label: "提示词 Prompts",
+                icon: Sparkles,
+                count: assets.filter((a) => a.doc.frontmatter.kind === "prompt").length,
+              },
+              {
+                id: "persona",
+                label: "角色 Personas",
+                icon: BookOpen,
+                count: assets.filter((a) => a.doc.frontmatter.kind === "persona").length,
+              },
+              {
+                id: "skill",
+                label: "技能 SKILL.md",
+                icon: Cpu,
+                count: assets.filter((a) => a.doc.frontmatter.kind === "skill").length,
+              },
+              {
+                id: "rule",
+                label: "规范 Rules",
+                icon: Terminal,
+                count: assets.filter((a) => a.doc.frontmatter.kind === "rule").length,
+              },
+            ].map((nav) => {
+              const Icon = nav.icon;
+              const current = kindFilter === nav.id;
+              return (
+                <button
+                  key={nav.id}
+                  type="button"
+                  data-testid={`nav-${nav.id}`}
+                  onClick={() => setKindFilter(nav.id as typeof kindFilter)}
+                  className="flex w-full items-center justify-between rounded-[6px] px-2 py-1.5 transition"
+                  style={{
+                    backgroundColor: current ? "var(--ink-accent-soft)" : "transparent",
+                    color: current ? "var(--ink-accent-fg)" : "var(--ink-fg-secondary)",
+                    fontWeight: current ? 600 : 400,
+                  }}
+                >
+                  <span className="flex min-w-0 items-center gap-2 truncate">
+                    <Icon className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{nav.label}</span>
+                  </span>
+                  <span
+                    className="ink-num shrink-0 font-mono text-[10.5px]"
+                    style={{ color: current ? "var(--ink-accent-fg)" : "var(--ink-fg-faint)" }}
+                  >
+                    {nav.count}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
 
-        <nav className="space-y-1 text-xs">
-          {[
-            { id: "all", label: "全部卡片", icon: Layers, count: assets.length },
-            {
-              id: "prompt",
-              label: "提示词 Prompts",
-              icon: Sparkles,
-              count: assets.filter((a) => a.doc.frontmatter.kind === "prompt").length,
-            },
-            {
-              id: "persona",
-              label: "专家角色 Personas",
-              icon: BookOpen,
-              count: assets.filter((a) => a.doc.frontmatter.kind === "persona").length,
-            },
-            {
-              id: "skill",
-              label: "技能包 SKILL.md",
-              icon: Cpu,
-              count: assets.filter((a) => a.doc.frontmatter.kind === "skill").length,
-            },
-            {
-              id: "rule",
-              label: "规范 Rules",
-              icon: Terminal,
-              count: assets.filter((a) => a.doc.frontmatter.kind === "rule").length,
-            },
-          ].map((nav) => {
-            const Icon = nav.icon;
-            const current = kindFilter === nav.id;
-            return (
-              <button
-                key={nav.id}
-                type="button"
-                data-testid={`nav-${nav.id}`}
-                onClick={() => setKindFilter(nav.id as typeof kindFilter)}
-                className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 transition ${
-                  current
-                    ? "bg-amber-500/15 font-semibold text-amber-700 dark:text-amber-400"
-                    : "opacity-80 hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/5"
-                }`}
+          {/* Quick Tag Filters */}
+          {topTags.length > 0 && (
+            <div className="mt-2.5 border-t pt-2.5" style={{ borderColor: "var(--ink-border-subtle)" }}>
+              <div
+                className="mb-1.5 px-1 font-mono text-[10px] uppercase"
+                style={{ color: "var(--ink-fg-faint)" }}
               >
-                <span className="flex items-center gap-2">
-                  <Icon className="h-3.5 w-3.5" />
-                  {nav.label}
-                </span>
-                <span className="font-mono text-[10px] opacity-65">{nav.count}</span>
-              </button>
-            );
-          })}
-        </nav>
+                标签快筛
+              </div>
+              <div className="flex flex-wrap gap-1 px-0.5">
+                {topTags.map((t) => {
+                  const activeTag = tagFilter === t.tag;
+                  return (
+                    <button
+                      key={t.tag}
+                      type="button"
+                      onClick={() => {
+                        setTagFilter((prev) => (prev === t.tag ? null : t.tag));
+                        if (kindFilter === "playground") setKindFilter("all");
+                      }}
+                      className="rounded-[4px] border px-1.5 py-0.5 text-[10.5px] transition"
+                      style={{
+                        borderColor: activeTag ? "var(--ink-include-border)" : "var(--ink-border-subtle)",
+                        backgroundColor: activeTag ? "var(--ink-include-bg)" : "var(--ink-surface-2)",
+                        color: activeTag ? "var(--ink-include-fg)" : "var(--ink-fg-muted)",
+                      }}
+                    >
+                      #{t.tag}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
-        <div className="my-3 border-t" style={{ borderColor: "var(--ink-border)" }} />
+          <div className="my-2.5 border-t" style={{ borderColor: "var(--ink-border-subtle)" }} />
 
-        <button
-          type="button"
-          data-testid="nav-playground"
-          onClick={() => setKindFilter("playground")}
-          className={`mb-1 flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs transition ${
-            kindFilter === "playground"
-              ? "bg-amber-500/15 font-semibold text-amber-700 dark:text-amber-400"
-              : "opacity-80 hover:bg-black/5 dark:hover:bg-white/5"
-          }`}
-        >
-          <Wand2 className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400" />
-          10 秒试射靶场
-        </button>
-
-        <button
-          type="button"
-          data-testid="open-agent-hub-btn"
-          onClick={() => setAgentHubOpen(true)}
-          className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-xs opacity-80 transition hover:bg-black/5 hover:text-amber-700 dark:hover:bg-white/5 dark:hover:text-amber-400"
-        >
-          <Plug className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-          连接 AI 助手 & 市场
-        </button>
-
-        <div className="mt-auto pt-3">
-          <label
-            className="flex cursor-pointer items-center justify-between rounded-xl border px-2.5 py-2 text-[11px]"
-            style={{ borderColor: "var(--ink-border)" }}
-          >
-            <span className="opacity-80">开发者 / 源码视图</span>
-            <input
-              type="checkbox"
-              data-testid="dev-mode-toggle"
-              checked={devMode}
-              onChange={(e) => {
-                setDevMode(e.target.checked);
-                if (!e.target.checked) setRawSourceMode(false);
+          <div className="space-y-0.5 text-xs">
+            <button
+              type="button"
+              data-testid="nav-playground"
+              onClick={() => setKindFilter("playground")}
+              className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 transition"
+              style={{
+                backgroundColor: kindFilter === "playground" ? "var(--ink-accent-soft)" : "transparent",
+                color: kindFilter === "playground" ? "var(--ink-accent-fg)" : "var(--ink-fg-secondary)",
+                fontWeight: kindFilter === "playground" ? 600 : 400,
               }}
-              className="accent-amber-500"
-            />
-          </label>
-        </div>
-      </aside>
+            >
+              <Wand2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-accent-fg)" }} />
+              <span className="truncate">10 秒试射靶场</span>
+            </button>
 
-      {/* Main Content Area */}
-      {kindFilter === "playground" ? (
-        <main className="flex flex-1 overflow-y-auto p-6">
-          <OnboardingPlayground onComplete={() => setKindFilter("all")} />
-        </main>
-      ) : (
-        <div className="flex min-w-0 flex-1">
-          {/* Middle Column: Card List */}
-          <section
-            className={`flex shrink-0 flex-col border-r transition-all ${
-              aiLabOpen ? "w-52 xl:w-56" : "w-56 lg:w-64"
-            }`}
-            style={{ borderColor: "var(--ink-border)" }}
-          >
+            <button
+              type="button"
+              data-testid="open-agent-hub-btn"
+              onClick={() => setAgentHubOpen(true)}
+              className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 transition hover:bg-[var(--ink-hover-bg)]"
+              style={{ color: "var(--ink-fg-secondary)" }}
+            >
+              <Plug className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-include-fg)" }} />
+              <span className="truncate">AI 助手 & 生态中心</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="open-vault-insights-btn"
+              onClick={() => setInsightsOpen(true)}
+              className="flex w-full items-center gap-2 rounded-[6px] px-2 py-1.5 transition hover:bg-[var(--ink-hover-bg)]"
+              style={{ color: "var(--ink-fg-secondary)" }}
+            >
+              <BarChart3 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--ink-ok-fg)" }} />
+              <span className="truncate">本地统计 & 备份</span>
+            </button>
+          </div>
+
+          {/* Bottom Hardware Detent Switch for Developer Mode */}
+          <div className="mt-auto pt-2.5">
             <div
-              className="flex items-center gap-2 border-b p-3"
-              style={{ borderColor: "var(--ink-border)" }}
+              className="flex items-center justify-between rounded-[6px] border px-2.5 py-1.5 text-[11px]"
+              style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-surface-2)" }}
+            >
+              <span className="truncate" style={{ color: "var(--ink-fg-secondary)" }}>
+                开发者 / 源码
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={devMode}
+                aria-label="开发者 / 源码视图"
+                data-testid="dev-mode-toggle"
+                data-checked={devMode ? "true" : "false"}
+                onClick={() => {
+                  setDevMode((prev) => {
+                    const next = !prev;
+                    if (!next) setRawSourceMode(false);
+                    return next;
+                  });
+                }}
+                className="ink-switch"
+              >
+                <span className="ink-switch-thumb" />
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        {/* Main Content Area */}
+        {kindFilter === "playground" ? (
+          <main
+            className="flex min-w-0 flex-1 overflow-y-auto p-6"
+            style={{ backgroundColor: "var(--ink-surface-0)" }}
+          >
+            <OnboardingPlayground onComplete={() => setKindFilter("all")} />
+          </main>
+        ) : (
+          <div className="flex min-w-0 flex-1 overflow-hidden">
+            {/* Middle Column: Card List */}
+            <section
+              className={`flex shrink-0 flex-col border-r transition-all ${
+                rightDrawerOpen ? "w-[212px]" : "w-[212px] lg:w-[240px]"
+              }`}
+              style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-surface-1)" }}
             >
               <div
-                className="flex flex-1 items-center gap-2 rounded-xl border px-2.5 py-1.5"
+                className="flex h-11 shrink-0 items-center gap-1.5 border-b px-2.5"
                 style={{ borderColor: "var(--ink-border)" }}
               >
-                <Search className="h-3.5 w-3.5 shrink-0 opacity-55" />
-                <input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="筛选卡片..."
-                  className="min-w-0 w-full bg-transparent text-xs outline-none"
-                />
-              </div>
-              <button
-                type="button"
-                data-testid="new-card-btn"
-                onClick={() => void handleCreateNew()}
-                className="shrink-0 rounded-xl bg-amber-500 p-2 text-black hover:bg-amber-400"
-                title="新建提示词"
-                aria-label="新建提示词"
-              >
-                <Plus className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto p-2">
-              {filtered.map((item) => {
-                const fm = item.doc.frontmatter;
-                const isSelected = active?.doc.frontmatter.id === fm.id;
-                return (
-                  <button
-                    key={fm.id}
-                    type="button"
-                    data-testid={`studio-card-${fm.id}`}
-                    onClick={() => setSelectedId(fm.id)}
-                    className={`mb-1.5 w-full rounded-xl border p-3 text-left transition ${
-                      isSelected
-                        ? "border-amber-500/50 bg-amber-500/12"
-                        : "border-transparent hover:bg-black/5 dark:hover:bg-white/5"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="flex min-w-0 items-center gap-1.5 truncate text-xs font-semibold">
-                        {isSelected && isDirty && (
-                          <span
-                            data-testid="unsaved-dot"
-                            title="有未保存改动（Ctrl+S 保存）"
-                            className="h-2 w-2 shrink-0 rounded-full bg-rose-500"
-                          />
-                        )}
-                        <span className="truncate">{fm.title}</span>
-                      </span>
-                      {fm.alias && (
-                        <kbd className="shrink-0 rounded bg-black/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:bg-white/10 dark:text-amber-400">
-                          {fm.alias}
-                        </kbd>
-                      )}
-                    </div>
-                    <div className="mt-1 line-clamp-2 text-[11px] opacity-65">
-                      {fm.description || item.doc.body.slice(0, 72)}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Right Column: Visual / CodeMirror 6 Editor */}
-          <main className="flex min-w-0 flex-1 flex-col">
-            {active ? (
-              <>
-                <header
-                  className="flex flex-col gap-2 border-b px-5 py-3"
-                  style={{ borderColor: "var(--ink-border)" }}
+                <div className="relative flex min-w-0 flex-1 items-center">
+                  <Search
+                    className="pointer-events-none absolute left-2 h-3.5 w-3.5"
+                    style={{ color: "var(--ink-fg-faint)" }}
+                  />
+                  <input
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="筛选卡片..."
+                    className="ink-input w-full py-1 pl-7 pr-2 text-xs"
+                  />
+                </div>
+                <button
+                  type="button"
+                  data-testid="new-card-btn"
+                  onClick={() => void handleCreateNew()}
+                  className="ink-btn-primary shrink-0 p-1.5"
+                  title={`新建卡片 (${mod}+N)`}
+                  aria-label="新建提示词"
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <input
-                      data-testid="editor-title-input"
-                      value={titleDraft}
-                      onChange={(e) => setTitleDraft(e.target.value)}
-                      className="min-w-0 flex-1 bg-transparent text-base font-bold outline-none"
-                    />
-                    <input
-                      value={aliasDraft}
-                      onChange={(e) => setAliasDraft(e.target.value)}
-                      placeholder="短别名"
-                      className="w-16 shrink-0 rounded-lg border bg-transparent px-2 py-1 text-center font-mono text-xs outline-none focus:border-amber-500"
-                      style={{ borderColor: "var(--ink-border)" }}
-                    />
-                  </div>
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
+              <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+                {filtered.length === 0 ? (
+                  <div className="px-3 py-8 text-center text-xs" style={{ color: "var(--ink-fg-muted)" }}>
+                    <p>当前筛选下暂无匹配卡片</p>
+                    {hasActiveFilter && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearch("");
+                          setTagFilter(null);
+                          setKindFilter("all");
+                        }}
+                        className="ink-btn mt-2.5 px-2.5 py-1 text-[11px]"
+                      >
+                        清空筛选条件
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  filtered.map((item) => {
+                    const fm = item.doc.frontmatter;
+                    const isSelected = active?.doc.frontmatter.id === fm.id;
+                    return (
+                      <button
+                        key={fm.id}
+                        type="button"
+                        data-testid={`studio-card-${fm.id}`}
+                        onClick={() => {
+                          if (fm.id !== active?.doc.frontmatter.id) {
+                            requestNavigate({ type: "select-card", id: fm.id });
+                          }
+                        }}
+                        className="mb-1 w-full rounded-[6px] border px-2.5 py-2 text-left transition"
+                        style={{
+                          borderColor: isSelected ? "var(--ink-accent-border)" : "transparent",
+                          backgroundColor: isSelected ? "var(--ink-surface-3)" : "transparent",
+                          boxShadow: isSelected ? "inset 0 1px 0 var(--ink-specular)" : "none",
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+                            {isSelected && isDirty && (
+                              <span
+                                data-testid="unsaved-dot"
+                                title="有未保存改动（Ctrl+S 保存）"
+                                className="ink-led ink-led-accent"
+                              />
+                            )}
+                            {fm.pinned && (
+                              <Star
+                                className="h-3 w-3 shrink-0 fill-current"
+                                style={{ color: "var(--ink-accent-fg)" }}
+                              />
+                            )}
+                            <span className="truncate" style={{ color: "var(--ink-fg)" }}>
+                              {fm.title}
+                            </span>
+                          </span>
+                          {fm.alias && <kbd className="ink-kbd-accent shrink-0">{fm.alias}</kbd>}
+                        </div>
+                        <div
+                          className="mt-1 line-clamp-2 text-[11px] leading-snug"
+                          style={{ color: "var(--ink-fg-muted)" }}
+                        >
+                          {fm.description || item.doc.body.slice(0, 68)}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </section>
+
+            {/* Right Main Zed-Style Borderless Editor Column */}
+            <main
+              className="relative flex min-w-0 flex-1 flex-col"
+              style={{ backgroundColor: "var(--ink-surface-2)" }}
+            >
+              {active ? (
+                <>
+                  {/* Compact 44px Editor Header */}
+                  <header
+                    className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-3.5"
+                    style={{ borderColor: "var(--ink-border)" }}
+                  >
+                    <div className="flex min-w-[175px] flex-1 items-center gap-1.5">
+                      <input
+                        data-testid="editor-title-input"
+                        value={titleDraft}
+                        onChange={(e) => setTitleDraft(e.target.value)}
+                        className="min-w-0 flex-1 bg-transparent text-[13.5px] font-bold outline-none"
+                        style={{ color: "var(--ink-fg)" }}
+                      />
+                      <div className="relative flex shrink-0 items-center">
+                        <input
+                          data-testid="editor-alias-input"
+                          value={aliasDraft}
+                          onChange={(e) => setAliasDraft(e.target.value)}
+                          placeholder="别名"
+                          title={
+                            aliasConflictCard
+                              ? `别名冲突：已被「${aliasConflictCard.doc.frontmatter.title}」使用`
+                              : "2 字母快捷别名（如 cr / rs）"
+                          }
+                          className="ink-input w-11 px-1 py-0.5 text-center font-mono text-[11px]"
+                          style={
+                            aliasConflictCard
+                              ? {
+                                  borderColor: "var(--ink-danger)",
+                                  color: "var(--ink-danger-fg)",
+                                }
+                              : undefined
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    {/* Concise Action Toolbar */}
+                    <div className="flex shrink-0 items-center gap-1 text-[11.5px]">
                       {devMode && (
                         <button
                           type="button"
                           data-testid="toggle-raw-md-btn"
                           onClick={() => setRawSourceMode((s) => !s)}
-                          className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 ${
+                          className="ink-btn px-1.5 py-1"
+                          style={
                             rawSourceMode
-                              ? "border-amber-500 text-amber-700 dark:text-amber-400"
-                              : "opacity-80"
-                          }`}
-                          style={!rawSourceMode ? { borderColor: "var(--ink-border)" } : undefined}
+                              ? {
+                                  borderColor: "var(--ink-accent)",
+                                  backgroundColor: "var(--ink-accent-soft)",
+                                  color: "var(--ink-accent-fg)",
+                                }
+                              : undefined
+                          }
+                          title="切换完整 YAML Markdown 源码"
                         >
                           <Code2 className="h-3.5 w-3.5" />
-                          MD 源码
+                          <span className={rightDrawerOpen ? "hidden 2xl:inline" : "hidden xl:inline"}>MD</span>
                         </button>
                       )}
                       <button
                         type="button"
+                        data-testid="open-inspector-btn"
+                        onClick={() => toggleInspector()}
+                        className="ink-btn px-1.5 py-1 font-medium"
+                        style={
+                          inspectorOpen
+                            ? {
+                                borderColor: "var(--ink-accent)",
+                                backgroundColor: "var(--ink-accent-soft)",
+                                color: "var(--ink-accent-fg)",
+                              }
+                            : undefined
+                        }
+                        title={`实时试填预览 / 成本 / 体检 (${mod}+P)`}
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span className={rightDrawerOpen ? "hidden 2xl:inline" : "hidden xl:inline"}>预览</span>
+                      </button>
+                      <button
+                        type="button"
                         data-testid="open-time-machine-btn"
                         onClick={() => setTimeMachineOpen(true)}
-                        className="flex items-center gap-1 rounded-lg border px-2.5 py-1 opacity-85 hover:border-amber-500"
-                        style={{ borderColor: "var(--ink-border)" }}
+                        className="ink-btn px-1.5 py-1"
+                        title={`历史时光机 (${mod}+H)`}
                       >
                         <History className="h-3.5 w-3.5" />
-                        时光机
+                        <span className={rightDrawerOpen ? "hidden 2xl:inline" : "hidden xl:inline"}>时光机</span>
                       </button>
                       <button
                         type="button"
                         data-testid="open-share-card-btn"
                         onClick={() => setShareOpen(true)}
-                        className="flex items-center gap-1 rounded-lg border px-2.5 py-1 opacity-85 hover:border-amber-500"
-                        style={{ borderColor: "var(--ink-border)" }}
+                        className="ink-btn px-1.5 py-1"
+                        title="导出分享卡片"
                       >
                         <Share2 className="h-3.5 w-3.5" />
-                        分享卡片
+                        <span className={rightDrawerOpen ? "hidden 2xl:inline" : "hidden xl:inline"}>分享</span>
                       </button>
                       <button
                         type="button"
                         data-testid="open-ai-lab-btn"
-                        onClick={() => setAiLabOpen((o) => !o)}
-                        className={`flex items-center gap-1 rounded-lg border px-2.5 py-1 font-medium ${
+                        onClick={toggleAiLab}
+                        className="ink-btn px-2 py-1 font-medium"
+                        style={
                           aiLabOpen
-                            ? "border-amber-500 bg-amber-500/15 text-amber-700 dark:text-amber-400"
-                            : "hover:border-amber-500"
-                        }`}
-                        style={!aiLabOpen ? { borderColor: "var(--ink-border)" } : undefined}
+                            ? {
+                                borderColor: "var(--ink-accent)",
+                                backgroundColor: "var(--ink-accent-soft)",
+                                color: "var(--ink-accent-fg)",
+                              }
+                            : undefined
+                        }
+                        title={`AI 实验室：炼丹 & 多模型赛马 (${mod}+L)`}
                       >
                         <Wand2 className="h-3.5 w-3.5" />
-                        AI 实验室
+                        <span className={rightDrawerOpen ? "hidden 2xl:inline" : "hidden xl:inline"}>
+                          AI 实验室
+                        </span>
+                        <span className={rightDrawerOpen ? "inline 2xl:hidden" : "inline xl:hidden"}>
+                          AI
+                        </span>
                       </button>
-                    </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="duplicate-card-btn"
+                        onClick={() => void handleDuplicateActive()}
+                        className="ink-btn p-1.5"
+                        title={`克隆复制当前卡片 (${mod}+D)`}
+                        aria-label="复制当前卡片"
+                      >
+                        <CopyPlus className="h-3.5 w-3.5" />
+                      </button>
+
                       {confirmDeleteId === active.doc.frontmatter.id ? (
-                        <>
+                        <div className="flex items-center gap-1">
                           <button
                             type="button"
                             data-testid="confirm-delete-card-btn"
                             disabled={deleting}
                             onClick={() => void handleDeleteActive()}
-                            className="rounded-lg bg-rose-600 px-2.5 py-1 font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                            className="rounded-[6px] px-2 py-1 text-[11px] font-semibold text-white"
+                            style={{ backgroundColor: "var(--ink-danger)" }}
                           >
                             {deleting ? "删除中..." : "确认删除"}
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
-                            className="rounded-lg border px-2 py-1 opacity-75 hover:opacity-100"
-                            style={{ borderColor: "var(--ink-border)" }}
+                            className="ink-btn px-2 py-1 text-[11px]"
                           >
                             取消
                           </button>
-                        </>
+                        </div>
                       ) : (
                         <button
                           type="button"
                           data-testid="delete-card-btn"
                           onClick={() => setConfirmDeleteId(active.doc.frontmatter.id)}
-                          className="rounded-lg border p-1.5 opacity-70 transition hover:border-rose-500/60 hover:text-rose-600 dark:hover:text-rose-400"
-                          style={{ borderColor: "var(--ink-border)" }}
+                          className="ink-btn p-1.5 hover:text-[var(--ink-danger-fg)]"
                           title="删除当前卡片"
                           aria-label="删除当前卡片"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       )}
+
+                      {/* Stateful Save Button: Clean calm ghost vs Dirty primary with ⌘S keycap */}
                       <button
                         type="button"
                         data-testid="save-card-btn"
                         disabled={saving}
                         onClick={() => void handleSave()}
-                        className="relative flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1 font-semibold text-black hover:bg-amber-400 disabled:opacity-60"
-                        title="保存改动 (Ctrl+S)"
+                        className={isDirty ? "ink-btn-primary px-2.5 py-1" : "ink-btn px-2 py-1"}
+                        title={`保存改动 (${mod}+S)`}
                       >
-                        {isDirty && (
-                          <span className="h-1.5 w-1.5 rounded-full bg-rose-700" aria-hidden="true" />
+                        {isDirty ? (
+                          <>
+                            <Save className="h-3.5 w-3.5" />
+                            <span>{saving ? "保存中..." : "保存"}</span>
+                            <kbd className="ink-kbd-on-accent hidden xl:inline-flex">{mod}S</kbd>
+                          </>
+                        ) : (
+                          <>
+                            <span className="ink-led ink-led-ok" />
+                            <span>已保存</span>
+                          </>
                         )}
-                        <Save className="h-3.5 w-3.5" />
-                        {saving ? "保存中..." : isDirty ? "保存*" : "保存"}
                       </button>
                     </div>
-                  </div>
-                </header>
+                  </header>
 
-                {/* Quick Chip Insertion Toolbar (L2 progressive enhancement) */}
-                <div
-                  className="flex flex-wrap items-center justify-between gap-2 border-b px-5 py-2 text-[11px]"
-                  style={{ borderColor: "var(--ink-border)" }}
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="opacity-60">快速插入胶囊：</span>
-                    {[
-                      { label: "+ 填空位", snippet: "{{ topic }}" },
-                      { label: "+ 剪贴板", snippet: "{{ clipboard }}" },
-                      { label: "+ 固定 Git Diff", snippet: "```diff\n{{ git.diff }}\n```" },
-                      { label: "+ 网页正文", snippet: "{{ url.readable }}" },
-                      { label: "+ @include(no-ai-slop)", snippet: "@include(no-ai-slop)" },
-                    ].map((chip) => (
-                      <button
-                        key={chip.label}
-                        type="button"
-                        onClick={() => insertChip(chip.snippet)}
-                        className="rounded-md border px-2 py-0.5 font-mono transition hover:border-amber-500 hover:text-amber-700 dark:hover:text-amber-400"
-                        style={{ borderColor: "var(--ink-border)" }}
-                      >
-                        {chip.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="flex items-center gap-3 font-mono opacity-75">
-                    <span>≈ {tokens} tokens</span>
-                    {findings.length > 0 && (
-                      <span className="flex items-center gap-1 text-rose-600 dark:text-rose-400">
-                        <ShieldAlert className="h-3.5 w-3.5" />
-                        {findings.length} 敏感预警
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {saveToast && (
-                  <div
-                    className={`mx-5 mt-3 rounded-xl px-3.5 py-2 text-xs ${
-                      saveToast.tone === "error"
-                        ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                        : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
-                    }`}
-                  >
-                    {saveToast.text}
-                  </div>
-                )}
-
-                <div className="min-h-0 flex-1 p-5">
-                  {rawSourceMode ? (
-                    <pre
-                      data-testid="raw-md-source"
-                      className="h-full overflow-auto rounded-xl border p-4 font-mono text-xs leading-relaxed"
+                  {/* Duplicate Alias Inline Warning (#41 Med#2) */}
+                  {aliasConflictCard && (
+                    <div
+                      data-testid="alias-conflict-banner"
+                      className="flex items-center gap-2 border-b px-4 py-1 text-[11px]"
                       style={{
-                        borderColor: "var(--ink-border)",
-                        backgroundColor: "var(--ink-editor-bg)",
+                        borderColor: "var(--ink-danger)",
+                        backgroundColor: "var(--ink-danger-soft)",
+                        color: "var(--ink-danger-fg)",
                       }}
                     >
-                      {rawMarkdownPreview}
-                    </pre>
-                  ) : (
-                    <PromptCodeEditor
-                      key={active.doc.frontmatter.id}
-                      ref={editorRef}
-                      value={bodyDraft}
-                      onChange={setBodyDraft}
-                    />
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        短别名 <code className="font-mono font-bold">{aliasDraft.trim()}</code> 与卡片「
+                        {aliasConflictCard.doc.frontmatter.title}」重复，Spotlight 搜索可能冲突。
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Unsaved Changes Navigation Guard Banner (#41 Med#2) */}
+                  {pendingNav && (
+                    <div
+                      data-testid="unsaved-guard-banner"
+                      className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5 text-xs"
+                      style={{
+                        borderColor: "var(--ink-accent)",
+                        backgroundColor: "var(--ink-accent-soft)",
+                        color: "var(--ink-accent-fg)",
+                      }}
+                    >
+                      <span>当前卡片有尚未保存的改动，是否先保存再离开？</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const ok = await handleSave();
+                            if (ok) executePendingNav(pendingNav);
+                          }}
+                          className="ink-btn-primary px-2.5 py-0.5 text-[11px]"
+                        >
+                          保存并继续
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => executePendingNav(pendingNav)}
+                          className="ink-btn px-2.5 py-0.5 text-[11px]"
+                        >
+                          放弃改动
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingNav(null)}
+                          className="ink-btn px-2 py-0.5 text-[11px]"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Named Milestone Snapshot Prompt (Ctrl+Shift+S) */}
+                  {milestoneOpen && (
+                    <div
+                      data-testid="milestone-snapshot-bar"
+                      className="flex items-center gap-2 border-b px-4 py-1.5 text-xs"
+                      style={{
+                        borderColor: "var(--ink-border)",
+                        backgroundColor: "var(--ink-surface-1)",
+                      }}
+                    >
+                      <span className="shrink-0 font-medium" style={{ color: "var(--ink-accent-fg)" }}>
+                        命名里程碑快照：
+                      </span>
+                      <input
+                        autoFocus
+                        value={milestoneLabel}
+                        onChange={(e) => setMilestoneLabel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleSave(undefined, milestoneLabel.trim() || "里程碑快照");
+                            setMilestoneOpen(false);
+                          } else if (e.key === "Escape") {
+                            setMilestoneOpen(false);
+                          }
+                        }}
+                        placeholder="如：v3 压测通过版..."
+                        className="ink-input min-w-0 flex-1 px-2 py-0.5 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleSave(undefined, milestoneLabel.trim() || "里程碑快照");
+                          setMilestoneOpen(false);
+                        }}
+                        className="ink-btn-primary px-2.5 py-0.5 text-[11px]"
+                      >
+                        保存快照
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMilestoneOpen(false)}
+                        className="ink-btn px-2 py-0.5 text-[11px]"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Metadata & Visual Variable Capsule Bar */}
+                  <VariableMetaBar
+                    kind={kindDraft}
+                    onChangeKind={setKindDraft}
+                    pinned={pinnedDraft}
+                    onTogglePin={() => setPinnedDraft((p) => !p)}
+                    description={descriptionDraft}
+                    onChangeDescription={setDescriptionDraft}
+                    tags={tagsDraft}
+                    onChangeTags={setTagsDraft}
+                    variables={variablesDraft}
+                    onChangeVariables={setVariablesDraft}
+                    undeclaredVars={healthReport?.undeclared_vars ?? []}
+                    unusedVars={healthReport?.unused_vars ?? []}
+                    onInsertVarInBody={(varName) => insertChip(`{{ ${varName} }}`)}
+                  />
+
+                  {/* Single-Line 32px Quick Chip Insertion Strip (never wraps to 3 rows!) */}
+                  <div
+                    className="relative flex h-8 shrink-0 items-center justify-between gap-2 border-b px-4 text-[11px]"
+                    style={{ borderColor: "var(--ink-border-subtle)", backgroundColor: "var(--ink-surface-2)" }}
+                  >
+                    <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto">
+                      {[
+                        { label: "{{ var }}", snippet: "{{ topic }}" },
+                        { label: "{{ clipboard }}", snippet: "{{ clipboard }}" },
+                        { label: "{{ git.diff }}", snippet: "```diff\n{{ git.diff }}\n```" },
+                        { label: "{{ url }}", snippet: "{{ url.readable }}" },
+                      ].map((chip) => (
+                        <button
+                          key={chip.label}
+                          type="button"
+                          onClick={() => insertChip(chip.snippet)}
+                          className="ink-btn shrink-0 px-2 py-0.5 font-mono text-[10.5px]"
+                        >
+                          + {chip.label}
+                        </button>
+                      ))}
+
+                      {/* Dynamic @include selector backed by real Vault assets */}
+                      <button
+                        type="button"
+                        data-testid="insert-include-picker-btn"
+                        onClick={() => setIncludePickerOpen((o) => !o)}
+                        className="ink-btn shrink-0 px-2 py-0.5 font-mono text-[10.5px]"
+                        style={{
+                          borderColor: includePickerOpen ? "var(--ink-include-border)" : undefined,
+                          color: "var(--ink-include-fg)",
+                        }}
+                      >
+                        + @include ▾
+                      </button>
+                    </div>
+
+                    {/* Real Vault @include Picker Popover */}
+                    {includePickerOpen && (
+                      <div
+                        data-testid="include-picker-popover"
+                        className="ink-modal absolute left-4 top-8 z-30 max-h-56 w-72 overflow-y-auto rounded-[8px] p-1.5"
+                        style={{ backgroundColor: "var(--ink-surface-3)" }}
+                      >
+                        <div
+                          className="px-2 py-1 font-mono text-[10px]"
+                          style={{ color: "var(--ink-fg-faint)" }}
+                        >
+                          选择 Vault 资产插入 @include(slug)
+                        </div>
+                        {includeCandidates.map((cand) => (
+                          <button
+                            key={cand.doc.frontmatter.id}
+                            type="button"
+                            onClick={() => {
+                              insertChip(`@include(${cand.doc.frontmatter.id})`);
+                              setIncludePickerOpen(false);
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-[5px] px-2 py-1.5 text-left text-xs transition hover:bg-[var(--ink-hover-bg)]"
+                          >
+                            <span className="truncate font-medium" style={{ color: "var(--ink-fg)" }}>
+                              {cand.doc.frontmatter.title}
+                            </span>
+                            <span
+                              className="shrink-0 font-mono text-[10px]"
+                              style={{ color: "var(--ink-include-fg)" }}
+                            >
+                              {cand.doc.frontmatter.id}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Zed-Style Borderless Full-Height Editor Canvas (ZERO p-5 moat!) */}
+                  <div className="min-h-0 flex-1 overflow-hidden">
+                    {rawSourceMode ? (
+                      <pre
+                        data-testid="raw-md-source"
+                        className="h-full overflow-auto p-4 font-mono text-xs leading-relaxed"
+                        style={{
+                          backgroundColor: "var(--ink-surface-0)",
+                          color: "var(--ink-fg-secondary)",
+                        }}
+                      >
+                        {rawMarkdownPreview}
+                      </pre>
+                    ) : (
+                      <PromptCodeEditor
+                        key={active.doc.frontmatter.id}
+                        ref={editorRef}
+                        dark={dark}
+                        value={effectiveBody}
+                        onChange={setBodyDraft}
+                        danglingIncludes={healthReport?.dangling_includes ?? []}
+                        onCursorChange={setCursorPos}
+                      />
+                    )}
+                  </div>
+
+                  {/* Floating non-overlapping save toast pill */}
+                  {saveToast && (
+                    <div
+                      className="pointer-events-none absolute bottom-3 right-4 z-20 rounded-[6px] border px-3 py-1.5 text-[11.5px] font-medium shadow-lg"
+                      style={{
+                        borderColor:
+                          saveToast.tone === "error" ? "var(--ink-danger)" : "var(--ink-ok)",
+                        backgroundColor: "var(--ink-surface-3)",
+                        color:
+                          saveToast.tone === "error"
+                            ? "var(--ink-danger-fg)"
+                            : "var(--ink-ok-fg)",
+                      }}
+                    >
+                      {saveToast.text}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="m-auto text-center text-xs" style={{ color: "var(--ink-fg-muted)" }}>
+                  <p>{hasActiveFilter ? "当前筛选条件下没有卡片" : "暂无卡片，点击左侧「+」创建第一张提示词"}</p>
+                  {hasActiveFilter && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearch("");
+                        setTagFilter(null);
+                        setKindFilter("all");
+                      }}
+                      className="ink-btn mt-2.5 px-3 py-1 text-xs"
+                    >
+                      清空筛选条件
+                    </button>
                   )}
                 </div>
+              )}
+            </main>
 
-                <footer
-                  className="flex items-center justify-between gap-3 border-t px-5 py-2 text-[11px] opacity-70"
-                  style={{ borderColor: "var(--ink-border)" }}
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    <span className="shrink-0 whitespace-nowrap">标签：</span>
-                    <input
-                      value={tagsDraft}
-                      onChange={(e) => setTagsDraft(e.target.value)}
-                      className="min-w-0 flex-1 bg-transparent outline-none"
-                    />
-                  </div>
-                  <span className="shrink-0 truncate font-mono">{active.doc.path} · Markdown</span>
-                </footer>
+            {/* Right Mutually-Exclusive Drawer Slot: Studio Inspector OR AI Lab */}
+            {active && (
+              <>
+                <StudioInspectorDrawer
+                  open={inspectorOpen}
+                  onClose={() => setInspectorOpen(false)}
+                  tab={inspectorTab}
+                  onChangeTab={setInspectorTab}
+                  variables={resolvedVarsForDraft}
+                  previewVarValues={previewVarValues}
+                  onChangePreviewVar={(name, val) =>
+                    setPreviewVarValues((prev) => ({ ...prev, [name]: val }))
+                  }
+                  renderRes={previewRender}
+                  renderError={previewRenderError}
+                  healthReport={healthReport}
+                  onApplyQuickFix={handleApplyQuickFix}
+                />
+                <AiLabDrawer
+                  open={aiLabOpen}
+                  onClose={() => setAiLabOpen(false)}
+                  assetId={active.doc.frontmatter.id}
+                  promptBody={effectiveBody}
+                  renderedPrompt={previewRender?.rendered || effectiveBody}
+                  onApplyPolished={(targetId, next) => handleSave(next, "AI 炼丹升级", targetId)}
+                  onCaptureFewShot={async (targetId, sampleInput, sampleOutput) => {
+                    const bodyAtClick = effectiveBody;
+                    try {
+                      const updated = await inkantApi.appendFewShot(
+                        bodyAtClick,
+                        sampleInput,
+                        sampleOutput,
+                      );
+                      if (activeIdRef.current !== targetId) return false;
+                      return await handleSave(updated, "收为 Few-Shot 范例", targetId);
+                    } catch (err) {
+                      showToast(`追加 Few-Shot 失败：${String(err)}`, "error", 3000);
+                      return false;
+                    }
+                  }}
+                />
               </>
-            ) : (
-              <div className="m-auto text-center text-xs opacity-60">
-                暂无卡片，点击左侧「+」按钮创建你的第一张提示词卡片
-              </div>
             )}
-          </main>
+          </div>
+        )}
+      </div>
 
-          {/* Collapsible Right AI Lab Drawer (inline on xl+, floating overlay on narrower viewports) */}
-          {active && (
-            <AiLabDrawer
-              open={aiLabOpen}
-              onClose={() => setAiLabOpen(false)}
-              assetId={active.doc.frontmatter.id}
-              promptBody={bodyDraft}
-              renderedPrompt={renderedForLab}
-              onApplyPolished={(targetId, next) => {
-                void handleSave(next, "AI 炼丹升级", targetId);
-              }}
-              onCaptureFewShot={(targetId, sampleInput, sampleOutput) => {
-                const bodyAtClick = bodyDraft;
-                void inkantApi
-                  .appendFewShot(bodyAtClick, sampleInput, sampleOutput)
-                  .then((updated) => {
-                    if (activeIdRef.current !== targetId) return;
-                    void handleSave(updated, "收为 Few-Shot 范例", targetId);
-                  })
-                  .catch((err) => {
-                    showToast(`追加 Few-Shot 失败：${String(err)}`, "error", 3000);
-                  });
-              }}
-            />
-          )}
-        </div>
-      )}
+      {/* Full-Width 28px Studio Bottom Telemetry HUD */}
+      <TelemetryHudBar
+        filePath={active?.doc.path ?? null}
+        cursor={cursorPos}
+        lintScore={healthReport?.score ?? null}
+        lintGrade={healthReport?.grade ?? null}
+        lintCount={healthReport?.diagnostics.length ?? 0}
+        sensitiveCount={findings.length}
+        tokens={tokens}
+        onOpenLint={() => toggleInspector("lint")}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onCopyPath={() => showToast("已复制文件相对路径", "ok", 1400)}
+      />
 
       {active && (
         <>
@@ -784,7 +1815,7 @@ export function StudioView({
             open={timeMachineOpen}
             onClose={() => setTimeMachineOpen(false)}
             assetId={active.doc.frontmatter.id}
-            currentBody={bodyDraft}
+            currentBody={effectiveBody}
             onRollback={(restored, label) =>
               void handleSave(restored, label, active.doc.frontmatter.id)
             }
@@ -797,8 +1828,14 @@ export function StudioView({
               frontmatter: {
                 ...active.doc.frontmatter,
                 title: titleDraft || active.doc.frontmatter.title,
+                alias: aliasDraft.trim() || null,
+                kind: kindDraft,
+                pinned: pinnedDraft,
+                tags: parsedTagsDraft,
+                description: descriptionDraft.trim() || null,
+                variables: variablesDraft,
               },
-              body: bodyDraft,
+              body: effectiveBody,
             }}
           />
         </>
@@ -810,6 +1847,33 @@ export function StudioView({
         assets={assets}
         onAssetsMutated={onReloadAssets}
       />
+
+      <VaultInsightsModal
+        open={insightsOpen}
+        onClose={() => setInsightsOpen(false)}
+        onAssetsMutated={onReloadAssets}
+        onJumpToAsset={(id) => {
+          setKindFilter("all");
+          setTagFilter(null);
+          setSearch("");
+          requestNavigate({ type: "select-card", id });
+        }}
+      />
+
+      <CommandPaletteModal
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={paletteCommands}
+        assets={assets}
+        onSelectAsset={(id) => {
+          setKindFilter("all");
+          setTagFilter(null);
+          setSearch("");
+          requestNavigate({ type: "select-card", id });
+        }}
+      />
+
+      <ShortcutCheatsheetModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>
   );
 }

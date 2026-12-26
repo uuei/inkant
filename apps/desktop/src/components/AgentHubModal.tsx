@@ -137,6 +137,23 @@ const IMPORT_SAMPLES: Record<ImportFormat, string> = {
   cherry: `[{"name":"前端架构顾问","prompt":"你是资深 React 19 架构师，帮我审查：{{code}}","group":["前端"]}]`,
   csv: "title,alias,tags,body\n周报极速提炼,zb2,职场;写作,帮我把下面记录提炼成 3 点核心产出：{{notes}}",
   obsidian: "~/Documents/ObsidianVault/Prompts",
+  "inkant-md": `---
+id: portable-arch-check
+title: 架构方案快速压测卡
+alias: ac
+kind: prompt
+tags: [架构, 便携分享]
+description: 通过分享卡片复制的便携 Inkant Markdown 提示词
+variables:
+  - name: design
+    label: 方案摘要
+    type: textarea
+    source: clipboard
+---
+
+请从扩展性、故障恢复与运维复杂度三个维度审查以下方案，给出不超过 5 条硬核建议：
+
+{{ design }}`,
 };
 
 interface StatusBanner {
@@ -144,12 +161,37 @@ interface StatusBanner {
   text: string;
 }
 
+function renderColoredJson(json: string) {
+  return json.split("\n").map((line, i) => {
+    const match = /^(\s*)"([^"]+)":(\s*)(.*)$/.exec(line);
+    if (!match) {
+      return (
+        <div key={i} style={{ color: "var(--ink-fg-muted)" }}>
+          {line}
+        </div>
+      );
+    }
+    const [, indent, key, space, rest] = match;
+    const isStringVal = rest.startsWith('"');
+    return (
+      <div key={i}>
+        <span>{indent}</span>
+        <span style={{ color: "var(--ink-include-fg)" }}>"{key}"</span>
+        <span style={{ color: "var(--ink-fg-muted)" }}>:{space}</span>
+        <span style={{ color: isStringVal ? "var(--ink-accent-fg)" : "var(--ink-fg-secondary)" }}>
+          {rest}
+        </span>
+      </div>
+    );
+  });
+}
+
 export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentHubModalProps) {
   const [tab, setTab] = useState<"mcp" | "sync" | "packs" | "import">("mcp");
   const [client, setClient] = useState<McpClientTarget>("cursor");
   const [mcpJson, setMcpJson] = useState("");
   const [skillTargetDir, setSkillTargetDir] = useState("~/.claude/skills");
-  const [rulesDestFile, setRulesDestFile] = useState("AGENTS.md");
+  const [rulesDestFile, setRulesDestFile] = useState("~/my-project/AGENTS.md");
   const [packInput, setPackInput] = useState("");
   const [importFormat, setImportFormat] = useState<ImportFormat>("raycast");
   const [importPayload, setImportPayload] = useState(IMPORT_SAMPLES.raycast);
@@ -166,6 +208,14 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
       }
     };
   }, []);
+
+  // Clear stale status banner whenever modal opens (#41 Med#5)
+  useEffect(() => {
+    if (open) {
+      setStatus(null);
+      setCopied(false);
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -190,18 +240,18 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
 
   const copyConfig = async () => {
     try {
-      await navigator.clipboard.writeText(mcpJson);
-    } catch {
-      // Headless fallback
+      await inkantApi.copyTextOnly(mcpJson);
+      setCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 1600);
+    } catch (err) {
+      setStatus({ kind: "error", text: `复制剪贴板失败（请手动全选复制）：${String(err)}` });
     }
-    setCopied(true);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopied(false);
-    }, 1600);
   };
 
   const handleExportItem = async (item: AssetSummary) => {
@@ -296,27 +346,29 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
     }
   };
 
+  const activeClientMeta = CLIENTS.find((c) => c.id === client);
+
   return (
     <ModalShell
       open={open}
       onClose={onClose}
       testId="agent-hub-modal"
       ariaLabel="连接我的 AI 助手与社区生态中心"
-      panelClassName="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border shadow-2xl"
+      panelClassName="flex max-h-[86vh] w-full max-w-3xl flex-col overflow-hidden rounded-[12px]"
     >
-      {/* Keep close button as the first button inside [data-testid="agent-hub-modal"] */}
+      {/* E2E INVARIANT: Keep close button as the FIRST <button> inside [data-testid="agent-hub-modal"] */}
       <div
-        className="flex items-center justify-between border-b px-5 py-3.5"
-        style={{ borderColor: "var(--ink-border)" }}
+        className="flex items-center justify-between border-b px-4 py-3"
+        style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-surface-1)" }}
       >
         <div className="flex items-center gap-2">
-          <Plug className="h-4 w-4 text-amber-700 dark:text-amber-400" />
-          <h2 className="text-sm font-semibold">连接我的 AI 助手 & 社区生态中心</h2>
+          <Plug className="h-4 w-4" style={{ color: "var(--ink-accent-fg)" }} />
+          <h2 className="text-sm font-semibold">连接 AI 助手 & 社区生态中心</h2>
         </div>
         <button
           type="button"
           onClick={onClose}
-          className="rounded-lg p-1 opacity-70 hover:opacity-100"
+          className="ink-btn p-1"
           aria-label="关闭生态中心"
         >
           <X className="h-4 w-4" />
@@ -325,7 +377,7 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
 
       <div
         className="flex flex-wrap gap-1 border-b px-4 py-2 text-xs"
-        style={{ borderColor: "var(--ink-border)" }}
+        style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-surface-1)" }}
       >
         {[
           { id: "mcp", label: "MCP 一键接入", icon: Plug },
@@ -334,6 +386,7 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
           { id: "import", label: "主流工具迁移导入", icon: Upload },
         ].map((item) => {
           const Icon = item.icon;
+          const active = tab === item.id;
           return (
             <button
               key={item.id}
@@ -343,11 +396,11 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
                 setTab(item.id as typeof tab);
                 setStatus(null);
               }}
-              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-                tab === item.id
-                  ? "bg-amber-500/20 text-amber-700 dark:text-amber-400"
-                  : "opacity-75 hover:opacity-100"
-              }`}
+              className="flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 font-medium transition"
+              style={{
+                backgroundColor: active ? "var(--ink-accent-soft)" : "transparent",
+                color: active ? "var(--ink-accent-fg)" : "var(--ink-fg-muted)",
+              }}
             >
               <Icon className="h-3.5 w-3.5" />
               {item.label}
@@ -356,107 +409,142 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
         })}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+      <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {status && (
           <div
             data-testid="hub-status-banner"
-            className={`mb-4 rounded-xl border px-3.5 py-2 text-xs ${
-              status.kind === "error"
-                ? "border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300"
-                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-            }`}
+            className="mb-3.5 rounded-[6px] border px-3 py-2 text-xs"
+            style={{
+              borderColor: status.kind === "error" ? "var(--ink-danger)" : "var(--ink-ok)",
+              backgroundColor: status.kind === "error" ? "var(--ink-danger-soft)" : "var(--ink-ok-soft)",
+              color: status.kind === "error" ? "var(--ink-danger-fg)" : "var(--ink-ok-fg)",
+            }}
           >
             {status.text}
           </div>
         )}
 
         {tab === "mcp" && (
-          <div className="space-y-4">
-            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs">
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+          <div className="space-y-3.5">
+            <div
+              className="flex items-start gap-2.5 rounded-[8px] border p-3 text-xs"
+              style={{
+                borderColor: "var(--ink-ok)",
+                backgroundColor: "var(--ink-ok-soft)",
+              }}
+            >
+              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" style={{ color: "var(--ink-ok-fg)" }} />
               <div>
-                <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                  内置官方 Rust{" "}
-                  <code className="rounded bg-emerald-500/15 px-1 font-mono">rmcp</code> Server ·
-                  默认零端口暴露
+                <div className="font-semibold" style={{ color: "var(--ink-ok-fg)" }}>
+                  内置官方 Rust <code className="font-mono">rmcp</code> Server · 默认零端口暴露
                 </div>
-                <div className="mt-0.5 opacity-85">
+                <div className="mt-0.5 text-[11.5px]" style={{ color: "var(--ink-fg-secondary)" }}>
                   优先通过 stdio 管道直连；可选 HTTP 模式严格绑定 <code>127.0.0.1</code> 并强制随机
                   256-bit Bearer Token 鉴权。
                 </div>
               </div>
             </div>
 
-            <div className="flex flex-wrap gap-2">
-              {CLIENTS.map((c) => (
+            <div className="flex flex-wrap gap-1.5">
+              {CLIENTS.map((c) => {
+                const active = client === c.id;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setClient(c.id)}
+                    className="rounded-[6px] border px-3 py-1.5 text-xs font-medium transition"
+                    style={{
+                      borderColor: active ? "var(--ink-accent)" : "var(--ink-border)",
+                      backgroundColor: active ? "var(--ink-surface-3)" : "transparent",
+                      color: active ? "var(--ink-accent-fg)" : "var(--ink-fg-secondary)",
+                    }}
+                  >
+                    {c.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* File-Header JSON Code Block (no floating overlay obscuring text) */}
+            <div
+              className="ink-panel overflow-hidden rounded-[8px]"
+              style={{ backgroundColor: "var(--ink-surface-0)" }}
+            >
+              <div
+                className="flex items-center justify-between gap-2 border-b px-3 py-2 font-mono text-[11px]"
+                style={{
+                  borderColor: "var(--ink-border)",
+                  backgroundColor: "var(--ink-surface-1)",
+                  color: "var(--ink-fg-muted)",
+                }}
+              >
+                <span className="truncate">{activeClientMeta?.configPath}</span>
                 <button
-                  key={c.id}
                   type="button"
-                  onClick={() => setClient(c.id)}
-                  className={`rounded-xl border px-3 py-1.5 text-xs transition ${
-                    client === c.id
-                      ? "border-amber-500 bg-amber-500/15 font-medium text-amber-700 dark:text-amber-400"
-                      : "opacity-75 hover:opacity-100"
-                  }`}
-                  style={client !== c.id ? { borderColor: "var(--ink-border)" } : undefined}
+                  onClick={() => void copyConfig()}
+                  className="ink-btn-primary shrink-0 px-2.5 py-1 text-[11px]"
                 >
-                  {c.label}
+                  {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {copied ? "已复制" : "复制 JSON"}
                 </button>
-              ))}
-            </div>
-
-            <div className="text-xs opacity-75">
-              目标配置路径：<code>{CLIENTS.find((c) => c.id === client)?.configPath}</code>
-            </div>
-
-            <div className="relative">
-              <pre
-                className="overflow-x-auto rounded-xl border p-4 font-mono text-xs leading-relaxed"
-                style={{ borderColor: "var(--ink-border)", backgroundColor: "var(--ink-editor-bg)" }}
-              >
-                {mcpJson}
+              </div>
+              <pre className="overflow-x-auto p-3.5 font-mono text-xs leading-relaxed">
+                {renderColoredJson(mcpJson)}
               </pre>
-              <button
-                type="button"
-                onClick={() => void copyConfig()}
-                className="absolute right-3 top-3 flex items-center gap-1 rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-medium text-black hover:bg-amber-400"
-              >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                {copied ? "已复制配置" : "复制 JSON"}
-              </button>
             </div>
           </div>
         )}
 
         {tab === "sync" && (
           <div className="space-y-3.5">
-            <div className="text-xs opacity-80">
+            <div className="text-xs" style={{ color: "var(--ink-fg-secondary)" }}>
               单向安全导出：Skill 输出到目标目录下的 <code>&lt;id&gt;/SKILL.md</code>，Rule
-              输出到指定的规则文件（如 <code>AGENTS.md</code> / <code>.cursorrules</code>）。
+              输出到具体项目路径的规则文件（建议填写完整绝对路径或 <code>~/...</code>）。
             </div>
 
             <div className="grid gap-2.5 sm:grid-cols-2">
               <label className="space-y-1 text-xs">
-                <span className="font-medium opacity-75">Skill 导出目录（targetDir）</span>
+                <span className="font-medium" style={{ color: "var(--ink-fg-muted)" }}>
+                  Skill 导出目录（targetDir）
+                </span>
                 <input
                   data-testid="skill-target-dir-input"
                   value={skillTargetDir}
                   onChange={(e) => setSkillTargetDir(e.target.value)}
                   placeholder="~/.claude/skills"
-                  className="w-full rounded-xl border bg-transparent px-3 py-1.5 font-mono text-xs outline-none focus:border-amber-500"
-                  style={{ borderColor: "var(--ink-border)" }}
+                  className="ink-input w-full px-3 py-1.5 font-mono text-xs"
                 />
               </label>
               <label className="space-y-1 text-xs">
-                <span className="font-medium opacity-75">Rules 导出文件路径（destFile）</span>
+                <span className="font-medium" style={{ color: "var(--ink-fg-muted)" }}>
+                  Rules 导出文件路径（destFile）
+                </span>
                 <input
                   data-testid="rules-dest-file-input"
                   value={rulesDestFile}
                   onChange={(e) => setRulesDestFile(e.target.value)}
-                  placeholder="AGENTS.md"
-                  className="w-full rounded-xl border bg-transparent px-3 py-1.5 font-mono text-xs outline-none focus:border-amber-500"
-                  style={{ borderColor: "var(--ink-border)" }}
+                  placeholder="~/my-project/AGENTS.md"
+                  className="ink-input w-full px-3 py-1.5 font-mono text-xs"
                 />
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {["~/my-project/AGENTS.md", "~/my-project/.cursorrules", "~/my-project/CLAUDE.md"].map(
+                    (preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setRulesDestFile(preset)}
+                        className="rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] transition hover:border-[var(--ink-accent)]"
+                        style={{
+                          borderColor: "var(--ink-border)",
+                          color: "var(--ink-fg-muted)",
+                        }}
+                      >
+                        {preset.split("/").pop()}
+                      </button>
+                    ),
+                  )}
+                </div>
               </label>
             </div>
 
@@ -466,8 +554,7 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
                   type="button"
                   disabled={busy}
                   onClick={() => void handleExportAllRules()}
-                  className="rounded-lg border px-3 py-1.5 text-xs font-medium hover:border-amber-500 hover:text-amber-700 disabled:opacity-50 dark:hover:text-amber-400"
-                  style={{ borderColor: "var(--ink-border)" }}
+                  className="ink-btn px-3 py-1.5 text-xs font-medium"
                 >
                   {busy ? "导出中..." : `一键合并导出全部 ${ruleItems.length} 条 Rules`}
                 </button>
@@ -475,24 +562,34 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
             )}
 
             {skillsAndRules.length === 0 ? (
-              <div className="rounded-xl border p-6 text-center text-xs opacity-60" style={{ borderColor: "var(--ink-border)" }}>
+              <div
+                className="rounded-[8px] border p-6 text-center text-xs"
+                style={{ borderColor: "var(--ink-border)", color: "var(--ink-fg-muted)" }}
+              >
                 当前暂无 Skill 或 Rule 卡片，可先在「社区 Pack 市场」安装内置规范包。
               </div>
             ) : (
               skillsAndRules.map((item) => (
                 <div
                   key={item.doc.frontmatter.id}
-                  className="flex items-center justify-between gap-3 rounded-xl border p-3.5"
-                  style={{ borderColor: "var(--ink-border)" }}
+                  className="ink-panel flex items-center justify-between gap-3 rounded-[8px] p-3"
+                  style={{ backgroundColor: "var(--ink-surface-1)" }}
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <span className="rounded bg-teal-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-teal-700 dark:text-teal-400">
+                    <div className="flex items-center gap-2 text-xs font-semibold">
+                      <span
+                        className="rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] uppercase"
+                        style={{
+                          borderColor: "var(--ink-include-border)",
+                          backgroundColor: "var(--ink-include-bg)",
+                          color: "var(--ink-include-fg)",
+                        }}
+                      >
                         {item.doc.frontmatter.kind}
                       </span>
                       <span className="truncate">{item.doc.frontmatter.title}</span>
                     </div>
-                    <div className="mt-1 font-mono text-[11px] opacity-65">
+                    <div className="mt-1 truncate font-mono text-[11px]" style={{ color: "var(--ink-fg-muted)" }}>
                       {item.doc.frontmatter.kind === "skill"
                         ? `${skillTargetDir.replace(/[/\\]+$/, "")}/${item.doc.frontmatter.id}/SKILL.md`
                         : rulesDestFile}
@@ -502,8 +599,7 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
                     type="button"
                     disabled={busy}
                     onClick={() => void handleExportItem(item)}
-                    className="shrink-0 rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:border-amber-500 hover:text-amber-700 disabled:opacity-50 dark:hover:text-amber-400"
-                    style={{ borderColor: "var(--ink-border)" }}
+                    className="ink-btn shrink-0 px-3 py-1.5 text-xs font-medium"
                   >
                     {busy ? "同步中..." : "单向同步"}
                   </button>
@@ -514,21 +610,20 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
         )}
 
         {tab === "packs" && (
-          <div className="space-y-4">
+          <div className="space-y-3.5">
             <div className="flex gap-2">
               <input
                 value={packInput}
                 onChange={(e) => setPackInput(e.target.value)}
-                placeholder="输入真实 GitHub 仓库（如 owner/prompt-pack），或留空一键安装内置精选包..."
-                className="w-full rounded-xl border bg-transparent px-3.5 py-2 text-xs outline-none focus:border-amber-500"
-                style={{ borderColor: "var(--ink-border)" }}
+                placeholder="输入 GitHub 仓库（如 owner/prompt-pack），或留空安装内置精选包..."
+                className="ink-input min-w-0 flex-1 px-3 py-2 text-xs"
               />
               <button
                 type="button"
                 data-testid="install-pack-btn"
                 disabled={busy}
                 onClick={() => void handleInstallGithubPack(packInput)}
-                className="shrink-0 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-50"
+                className="ink-btn-primary shrink-0 px-4 py-2 text-xs"
               >
                 {busy ? "安装中..." : "安装 Pack"}
               </button>
@@ -538,13 +633,18 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
               {BUILTIN_CURATED_PACKS.map((p) => (
                 <div
                   key={p.slug}
-                  className="flex items-center justify-between gap-3 rounded-xl border p-3.5"
-                  style={{ borderColor: "var(--ink-border)" }}
+                  className="ink-panel flex items-center justify-between gap-3 rounded-[8px] p-3"
+                  style={{ backgroundColor: "var(--ink-surface-1)" }}
                 >
                   <div className="min-w-0">
-                    <div className="text-sm font-medium">{p.title}</div>
-                    <div className="mt-0.5 text-[11px] opacity-70">{p.subtitle}</div>
-                    <div className="mt-1 flex flex-wrap gap-1.5 font-mono text-[10.5px] opacity-65">
+                    <div className="text-xs font-semibold">{p.title}</div>
+                    <div className="mt-0.5 text-[11px]" style={{ color: "var(--ink-fg-muted)" }}>
+                      {p.subtitle}
+                    </div>
+                    <div
+                      className="ink-num mt-1 flex flex-wrap gap-1.5 font-mono text-[10.5px]"
+                      style={{ color: "var(--ink-fg-faint)" }}
+                    >
                       <span>{p.slug}</span>
                       <span>· {p.cards.length} 张卡片</span>
                     </div>
@@ -553,8 +653,7 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
                     type="button"
                     disabled={busy}
                     onClick={() => void handleInstallBuiltinPack(p)}
-                    className="shrink-0 rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:border-amber-500 hover:text-amber-700 disabled:opacity-50 dark:hover:text-amber-400"
-                    style={{ borderColor: "var(--ink-border)" }}
+                    className="ink-btn shrink-0 px-3 py-1.5 text-xs font-medium"
                   >
                     {busy ? "安装中..." : "一键安装"}
                   </button>
@@ -566,48 +665,50 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
 
         {tab === "import" && (
           <div className="space-y-3">
-            <div className="flex flex-wrap gap-2 text-xs">
-              {(["raycast", "cherry", "csv", "obsidian"] as const).map((fmt) => (
-                <button
-                  key={fmt}
-                  type="button"
-                  data-testid={`import-format-${fmt}`}
-                  onClick={() => {
-                    setImportFormat(fmt);
-                    setImportPayload(IMPORT_SAMPLES[fmt]);
-                    setStatus(null);
-                  }}
-                  className={`rounded-lg border px-3 py-1.5 uppercase transition ${
-                    importFormat === fmt
-                      ? "border-amber-500 bg-amber-500/15 font-semibold text-amber-700 dark:text-amber-400"
-                      : "opacity-75 hover:opacity-100"
-                  }`}
-                  style={importFormat !== fmt ? { borderColor: "var(--ink-border)" } : undefined}
-                >
-                  {fmt}
-                </button>
-              ))}
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {(["raycast", "cherry", "csv", "obsidian", "inkant-md"] as const).map((fmt) => {
+                const active = importFormat === fmt;
+                return (
+                  <button
+                    key={fmt}
+                    type="button"
+                    data-testid={`import-format-${fmt}`}
+                    onClick={() => {
+                      setImportFormat(fmt);
+                      setImportPayload(IMPORT_SAMPLES[fmt]);
+                      setStatus(null);
+                    }}
+                    className="rounded-[6px] border px-2.5 py-1 font-mono text-[11px] uppercase transition"
+                    style={{
+                      borderColor: active ? "var(--ink-accent)" : "var(--ink-border)",
+                      backgroundColor: active ? "var(--ink-accent-soft)" : "transparent",
+                      color: active ? "var(--ink-accent-fg)" : "var(--ink-fg-secondary)",
+                      fontWeight: active ? 600 : 400,
+                    }}
+                  >
+                    {fmt}
+                  </button>
+                );
+              })}
             </div>
             {importFormat === "obsidian" ? (
               <div className="space-y-1.5">
-                <div className="text-xs opacity-75">
+                <div className="text-xs" style={{ color: "var(--ink-fg-muted)" }}>
                   输入本地 Obsidian Markdown 笔记目录路径，自动安全导入目录下的提示词笔记：
                 </div>
                 <input
                   value={importPayload}
                   onChange={(e) => setImportPayload(e.target.value)}
                   placeholder="~/Documents/ObsidianVault/Prompts"
-                  className="w-full rounded-xl border bg-transparent px-3.5 py-2.5 font-mono text-xs outline-none focus:border-amber-500"
-                  style={{ borderColor: "var(--ink-border)" }}
+                  className="ink-input w-full px-3 py-2 font-mono text-xs"
                 />
               </div>
             ) : (
               <textarea
-                rows={5}
+                rows={7}
                 value={importPayload}
                 onChange={(e) => setImportPayload(e.target.value)}
-                className="w-full rounded-xl border bg-transparent p-3 font-mono text-xs outline-none focus:border-amber-500"
-                style={{ borderColor: "var(--ink-border)" }}
+                className="ink-input w-full p-3 font-mono text-xs leading-relaxed"
               />
             )}
             <button
@@ -615,7 +716,7 @@ export function AgentHubModal({ open, onClose, assets, onAssetsMutated }: AgentH
               data-testid="confirm-import-btn"
               disabled={busy}
               onClick={() => void handleImport()}
-              className="rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-black hover:bg-amber-400 disabled:opacity-50"
+              className="ink-btn-primary px-4 py-2 text-xs"
             >
               {busy ? "正在导入..." : "一键导入到本地 Markdown 仓库"}
             </button>

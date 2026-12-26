@@ -139,6 +139,7 @@ pub fn import_raycast_json(json_str: &str, vault_root: &Path) -> Result<Vec<Path
                 tags: vec!["imported".into(), "raycast".into()],
                 description: None,
                 variables: vec![],
+                pinned: false,
             },
             body: item.text,
             path: rel_path,
@@ -178,6 +179,7 @@ pub fn import_cherry_studio_json(
                 tags,
                 description: None,
                 variables: vec![],
+                pinned: false,
             },
             body: item.prompt,
             path: rel_path,
@@ -191,7 +193,7 @@ pub fn import_cherry_studio_json(
 }
 
 /// Imports RFC 4180 CSV rows (`title,alias,tags,body`, header optional) into `vault_root`.
-/// Properly handles multi-line quoted cells, escaped `""`, and preserves literal `\n` in code.
+/// Properly handles multi-line quoted cells, escaped `""`, unquoted commas in body, and preserves literal `\n` in code.
 pub fn import_csv(csv_str: &str, vault_root: &Path) -> Result<Vec<PathBuf>, CoreError> {
     check_import_size(csv_str)?;
     let cleaned = csv_str.strip_prefix('\u{FEFF}').unwrap_or(csv_str);
@@ -227,7 +229,7 @@ pub fn import_csv(csv_str: &str, vault_root: &Path) -> Result<Vec<PathBuf>, Core
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        let body = parts[3].clone();
+        let body = parts[3..].join(",");
         let id = unique_slug("csv", &title, &body, idx + 1, &mut used_ids);
         let rel_path = imported_rel_path("csv", &id);
         let doc = PromptDoc {
@@ -239,6 +241,7 @@ pub fn import_csv(csv_str: &str, vault_root: &Path) -> Result<Vec<PathBuf>, Core
                 tags,
                 description: None,
                 variables: vec![],
+                pinned: false,
             },
             body,
             path: rel_path,
@@ -508,12 +511,13 @@ mod tests {
         assert_eq!(c.len(), 1);
 
         // Multi-line quoted RFC 4180 CSV with embedded newline, comma, escaped quotes, and literal `\n`
-        let csv_data = "title,alias,tags,body\r\n周报润色,zb,职场;写作,\"第一行，带逗号\r\n第二行 \"\"引号\"\" 与字面 \\n 保留\"\r\n";
+        // plus unquoted comma in body column (#41 Med#5)
+        let csv_data = "title,alias,tags,body\r\n周报润色,zb,职场;写作,\"第一行，带逗号\r\n第二行 \"\"引号\"\" 与字面 \\n 保留\"\r\nComma Test,cm,dev,first part, second part, third part\r\n";
         let csv = import_csv(csv_data, dir.path()).expect("csv");
-        assert_eq!(csv.len(), 1);
+        assert_eq!(csv.len(), 2);
 
         let loaded = load_vault(dir.path()).expect("load imported vault");
-        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded.len(), 4);
         let csv_doc = loaded
             .iter()
             .find(|d| d.frontmatter.title == "周报润色")
@@ -523,6 +527,11 @@ mod tests {
                 .body
                 .contains("第一行，带逗号\n第二行 \"引号\" 与字面 \\n 保留")
         );
+        let comma_doc = loaded
+            .iter()
+            .find(|d| d.frontmatter.title == "Comma Test")
+            .unwrap();
+        assert_eq!(comma_doc.body.trim(), "first part, second part, third part");
     }
 
     #[test]
@@ -538,6 +547,7 @@ mod tests {
                     tags: vec![],
                     description: None,
                     variables: vec![],
+                    pinned: false,
                 },
                 body: "nope".into(),
                 path: PathBuf::from("bad.md"),
@@ -558,6 +568,7 @@ mod tests {
                 tags: vec![],
                 description: None,
                 variables: vec![],
+                pinned: false,
             },
             body: "# Skill".into(),
             path: PathBuf::from("rust-auditor.md"),

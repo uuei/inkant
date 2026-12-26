@@ -11,6 +11,8 @@ workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true
 inkant-core.workspace = true
+inkant-security.workspace = true
+inkant-template = { path = "../inkant-template", default-features = false }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

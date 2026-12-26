@@ -503,7 +503,7 @@ async fn spike_b_mcp_stdio_full_protocol_e2e() {
         "expected multi-word FTS5 body recall for external-watch-test, got: {fts_text}"
     );
 
-    // 12. Verify initial startup SQLite sync populated `assets` AND `prompts/get` persisted `use_count > 0`
+    // 12. Verify initial startup SQLite sync populated `assets` AND `prompts/get` / `load_skill` persisted `use_count > 0` & `chars_saved > 0`
     let db_path = dir.path().join(".inkant").join("cache.db");
     let mut synced_ok = false;
     for _ in 0..20 {
@@ -511,14 +511,21 @@ async fn spike_b_mcp_stdio_full_protocol_e2e() {
             let asset_count: i64 = conn
                 .query_row("SELECT COUNT(*) FROM assets", [], |r| r.get(0))
                 .unwrap_or(0);
-            let cr_uses: i64 = conn
+            let (cr_uses, cr_chars): (i64, i64) = conn
                 .query_row(
-                    "SELECT use_count FROM assets WHERE id = 'code-review'",
+                    "SELECT use_count, chars_saved FROM assets WHERE id = 'code-review'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or((0, 0));
+            let skill_chars: i64 = conn
+                .query_row(
+                    "SELECT chars_saved FROM assets WHERE id = 'rust-auditor'",
                     [],
                     |r| r.get(0),
                 )
                 .unwrap_or(0);
-            if asset_count >= 12 && cr_uses > 0 {
+            if asset_count >= 12 && cr_uses > 0 && cr_chars > 0 && skill_chars > 0 {
                 synced_ok = true;
                 break;
             }
@@ -527,7 +534,7 @@ async fn spike_b_mcp_stdio_full_protocol_e2e() {
     }
     assert!(
         synced_ok,
-        "initial MCP boot sync must populate SQLite `assets` (>=12) and persist `prompts/get` use_count > 0"
+        "initial MCP boot sync must populate SQLite `assets` (>=12) and persist `prompts/get` & `load_skill` use_count/chars_saved > 0"
     );
 
     let _ = cli_w.shutdown().await;

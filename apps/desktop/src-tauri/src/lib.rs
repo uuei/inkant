@@ -1,20 +1,26 @@
 //! Inkant (墨咒) Tauri v2 Desktop Backend:
-//! - Dual-window architecture: lightweight resident `spotlight` + lazy/destroyable `studio`
+//! - Dual-window architecture: lightweight resident `spotlight` (close-to-hide + system tray)
+//!   + lazy/destroyable `studio`
 //! - Resident `AppState`: single-copy `VaultSnapshot` (`Vec<AssetSummary>` + O(1) incremental
 //!   upsert/remove outside write lock), `RwLock<SearchEngine>`, persistent SQLite WAL connection,
 //!   `vault_write_lock` serializing all mutations & syncs, zero-polling blocking `VaultWatcher`
-//!   thread (`recv_events_blocking`) emitting `"vault-updated"`, captured foreground window handle,
-//!   transient-error-safe BYOK key cache, and globally reused `reqwest::Client`
-//! - Zero dependency on `inkant-mcp` (imports MCP client config generator directly from `inkant-core`)
+//!   thread (`recv_events_blocking`) emitting `"vault-updated"`, deferred background FTS5 sync &
+//!   Jieba warmup, 1.5s TTL + `.git/{HEAD,index}` mtime Git context cache, leaf-lock streaming
+//!   LLM cancellation registry (`active_llm_runs`), captured foreground window handle,
+//!   transient-error-safe BYOK key cache, and globally lazy `reqwest::Client`
+//! - Zero dependency on `inkant-mcp` or `tiktoken-rs`
 //! - 100% IPC-contract aligned with `apps/desktop/src/lib/bridge.ts`.
 
 mod platform;
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::stream::{self, StreamExt};
 use inkant_core::importers::{
@@ -25,28 +31,37 @@ use inkant_core::mcp_config::{McpClientTarget, generate_client_mcp_config};
 use inkant_core::presets::seed_starter_vault;
 use inkant_core::watcher::{VaultEvent, VaultWatcher};
 use inkant_core::{
-    AssetFrontmatter, AssetKind, DiffLine, PromptDoc, SelfWriteFilter, SnapshotRecord,
-    VariableSpec, is_windows_reserved_name, line_diff, list_snapshots, load_vault,
-    open_shadow_cache, record_asset_usage, record_snapshot, set_snapshot_starred,
-    validate_asset_id, write_atomic_with_hash,
+    AssetFrontmatter, AssetKind, BackupRestoreReport, ConflictPolicy, DiffLine, PromptDoc,
+    SelfWriteFilter, SnapshotRecord, VariableSpec, VaultStats, export_vault_backup,
+    is_windows_reserved_name, line_diff, list_snapshots, load_vault, open_shadow_cache,
+    query_vault_stats, record_asset_usage_with_chars, record_snapshot, reset_usage_stats,
+    restore_vault_backup, set_snapshot_starred, validate_asset_id, write_atomic_with_hash,
 };
 use inkant_llm::{
-    ArenaEntryResult, CompletionRequest, CompletionResult, ModelProfile, PolishSuggestion,
-    ProviderKind, append_few_shot_example, default_model_profiles, polish_prompt_local, run_arena,
-    stream_completion,
+    ArenaEntryResult, CompletionRequest, CompletionResult, LlmStreamEvent, ModelProfile,
+    PolishSuggestion, PromptHealthReport, ProviderKind, append_few_shot_example,
+    default_model_profiles, evaluate_prompt_health, polish_prompt_local, run_arena,
+    run_arena_streaming, stream_completion, stream_completion_cancellable,
 };
-use inkant_os::{ForegroundWindowInfo, OsDiagnostics, default_spotlight_hotkey, diagnose_os};
-use inkant_search::{SearchEngine, SearchHit};
+use inkant_os::{
+    ForegroundWindowInfo, OsDiagnostics, RestoreOutcome, default_spotlight_hotkey, diagnose_os,
+};
+use inkant_search::{SearchEngine, SearchFilter, SearchHit, tokenize_for_fts5_fast};
 use inkant_security::{
     OsKeyringStore, SecretStore, SensitiveFinding, redact_sensitive_data, scan_sensitive_data,
 };
 use inkant_template::{
-    RenderContext, read_pinned_git_context, render_fast, resolve_variable_specs,
+    RenderContext, inspect_template_health, read_pinned_git_context, render_fast,
+    resolve_variable_specs,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::ipc::Channel;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tokio::sync::watch;
 
 /// Maximum number of concurrent models permitted in a single Side-by-Side Arena run.
 const MAX_ARENA_MODELS: usize = 4;
@@ -58,6 +73,80 @@ const MAX_PACK_FILE_BYTES: usize = 256 * 1024;
 const MAX_PACK_INDEX_JSON_BYTES: usize = 2 * 1024 * 1024;
 /// Concurrency level for downloading GitHub pack `.md` files.
 const PACK_DOWNLOAD_CONCURRENCY: usize = 8;
+/// TTL for cached `git` branch + diff reads during 80ms Spotlight live-preview typing (#41 Opt#4).
+const GIT_CACHE_TTL: Duration = Duration::from_millis(1500);
+/// Maximum number of pinned Git repositories tracked in the in-memory Git context cache.
+const GIT_CACHE_MAX_ENTRIES: usize = 32;
+/// Hard upper bound on decoded bytes saved via `save_binary_file_cmd` (16 MiB).
+const MAX_BINARY_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+/// Metadata key persisted in SQLite `kv_meta` once the starter vault has been seeded or initialized.
+const KV_STARTER_SEEDED_KEY: &str = "starter_seeded";
+
+/// Globally shared lazily-initialized HTTP client for GitHub pack downloads (#41 Opt#3).
+/// Defers TLS root-certificate initialization off the cold-start path.
+static SHARED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent("Inkant-Desktop/0.1")
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(8)
+        .build()
+        .expect("valid shared desktop reqwest client")
+});
+
+/// Cached Git branch/diff snapshot validated by 1.5s TTL + `.git/HEAD` & `.git/index` mtimes.
+#[derive(Debug, Clone)]
+struct CachedGitContext {
+    branch: String,
+    diff: String,
+    head_mtime: Option<SystemTime>,
+    index_mtime: Option<SystemTime>,
+    cached_at: Instant,
+}
+
+/// RAII guard that removes a streaming run from `AppState::active_llm_runs` when dropped.
+struct ActiveRunGuard {
+    state: Arc<AppState>,
+    run_id: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let mut runs = self
+            .state
+            .active_llm_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if runs
+            .get(&self.run_id)
+            .is_some_and(|existing| existing.same_channel(&self.tx))
+        {
+            runs.remove(&self.run_id);
+        }
+    }
+}
+
+/// RAII guard tracking active paste-and-restore transactions so Spotlight never reads back
+/// its own transient prompt text during the 300-480ms clipboard restore window (#41 Med#7).
+struct PasteInFlightGuard {
+    state: Arc<AppState>,
+}
+
+impl PasteInFlightGuard {
+    fn acquire(state: Arc<AppState>) -> Self {
+        state.paste_in_flight.fetch_add(1, Ordering::AcqRel);
+        Self { state }
+    }
+}
+
+impl Drop for PasteInFlightGuard {
+    fn drop(&mut self) {
+        self.state.paste_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Immutable single-copy in-memory snapshot of all vault assets, pre-resolved UI summaries,
 /// and O(1) ID indices (eliminates duplicate `Vec<PromptDoc>` memory overhead).
@@ -164,11 +253,114 @@ fn normalize_watch_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn is_starter_seeded(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM kv_meta WHERE key = ?1",
+        params![KV_STARTER_SEEDED_KEY],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+    .is_some_and(|v| v == "1")
+}
+
+fn mark_starter_seeded(conn: &Connection) {
+    if let Err(err) = conn.execute(
+        "INSERT OR REPLACE INTO kv_meta (key, value) VALUES (?1, '1')",
+        params![KV_STARTER_SEEDED_KEY],
+    ) {
+        tracing::warn!("Failed to persist `{KV_STARTER_SEEDED_KEY}` in kv_meta: {err}");
+    }
+}
+
+/// Resolves the `.git` metadata directory for `repo_path` (supporting subdirectories and
+/// worktree/submodule `.git` pointer files).
+fn resolve_git_dir(repo_path: &Path) -> Option<PathBuf> {
+    let mut cur = repo_path.to_path_buf();
+    for _ in 0..16 {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file()
+            && let Ok(raw) = fs::read_to_string(&dot_git)
+            && let Some(line) = raw.lines().next()
+            && let Some(rest) = line.trim().strip_prefix("gitdir:")
+        {
+            let target = PathBuf::from(rest.trim());
+            return Some(if target.is_absolute() {
+                target
+            } else {
+                cur.join(target)
+            });
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn read_git_state_mtimes(repo_path: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
+    let Some(git_dir) = resolve_git_dir(repo_path) else {
+        return (None, None);
+    };
+    let head_mtime = fs::metadata(git_dir.join("HEAD"))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let index_mtime = fs::metadata(git_dir.join("index"))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    (head_mtime, index_mtime)
+}
+
+/// Verifies `repo_path` is an actual Git working tree (rejecting plain non-Git directories
+/// such as `~/Desktop` with a clear error instead of returning `branch = "unknown"`, #41 High#3).
+fn verify_git_repository(repo_path: &Path) -> Result<(), String> {
+    if !repo_path.is_dir() {
+        return Err(format!(
+            "Git repository directory does not exist: {}",
+            repo_path.display()
+        ));
+    }
+    let mut cmd = Command::new("git");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-C"])
+        .arg(repo_path)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| {
+            format!(
+                "Failed to invoke `git` while inspecting `{}`: {e}",
+                repo_path.display()
+            )
+        })?;
+
+    let is_work_tree =
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true";
+    if !is_work_tree {
+        return Err(format!(
+            "Directory is not a Git repository: {}",
+            repo_path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Resident desktop backend state shared across all Tauri commands, background `VaultWatcher`,
 /// and global shortcut callbacks.
 ///
 /// Strict lock acquisition order: `vault_write_lock` -> `db` -> `search` -> `snapshot`.
-/// Leaf locks (`self_writes`, `foreground_window`, `provider_key_cache`) never nest any other lock.
+/// Leaf locks (`self_writes`, `foreground_window`, `provider_key_cache`, `git_cache`,
+/// `active_llm_runs`, `hotkey_status`) never nest any other lock and are never held across `.await`.
 struct AppState {
     vault_dir: PathBuf,
     vault_write_lock: Mutex<()>,
@@ -177,12 +369,28 @@ struct AppState {
     db: Mutex<Connection>,
     self_writes: Mutex<SelfWriteFilter>,
     foreground_window: Mutex<Option<ForegroundWindowInfo>>,
-    http_client: reqwest::Client,
     provider_key_cache: RwLock<HashMap<&'static str, bool>>,
+    git_cache: Mutex<HashMap<String, CachedGitContext>>,
+    active_llm_runs: Mutex<HashMap<String, watch::Sender<bool>>>,
+    hotkey_status: Mutex<(bool, Option<String>)>,
+    paste_in_flight: AtomicUsize,
 }
 
 impl AppState {
+    /// Initializes desktop state with synchronous FTS5 index sync (used by unit tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn from_vault_dir(vault_dir: PathBuf) -> Result<Arc<Self>, String> {
+        Self::from_vault_dir_impl(vault_dir, false)
+    }
+
+    /// Initializes desktop state for millisecond cold-start Spotlight first paint (#41 Opt#3):
+    /// loads the in-memory hot index via `SearchEngine::from_docs` immediately and defers
+    /// SQLite FTS5 `sync_index` + `JIEBA` warmup to a background thread.
+    fn from_vault_dir_deferred(vault_dir: PathBuf) -> Result<Arc<Self>, String> {
+        Self::from_vault_dir_impl(vault_dir, true)
+    }
+
+    fn from_vault_dir_impl(vault_dir: PathBuf, defer_index: bool) -> Result<Arc<Self>, String> {
         platform::ensure_private_dir(&vault_dir).map_err(|e| {
             format!(
                 "failed to create private vault dir `{}`: {e}",
@@ -197,32 +405,34 @@ impl AppState {
             )
         })?;
 
+        let db_path = meta_dir.join("cache.db");
+        let mut conn = open_shadow_cache(&db_path).map_err(|e| e.to_string())?;
+        let seeded_before = is_starter_seeded(&conn);
+
         let mut docs = load_vault(&vault_dir).map_err(|e| e.to_string())?;
-        if docs.is_empty() {
+        if docs.is_empty() && !seeded_before {
             if let Err(err) = seed_starter_vault(&vault_dir) {
                 tracing::warn!("Failed to seed initial starter vault: {err}");
             } else {
                 docs = load_vault(&vault_dir).unwrap_or_default();
+                mark_starter_seeded(&conn);
             }
+        } else if !docs.is_empty() && !seeded_before {
+            // Existing vault already has user assets: mark seeded so deleting all cards later
+            // never unexpectedly resurrects the 12 starter cards on next restart (#41 Med#2).
+            mark_starter_seeded(&conn);
         }
 
-        let db_path = meta_dir.join("cache.db");
-        let mut conn = open_shadow_cache(&db_path).map_err(|e| e.to_string())?;
-        let mut search = SearchEngine::default();
-        // Incremental hash-diffed sync at startup (never wipes unchanged FTS5 rows).
-        search
-            .sync_index(&mut conn, &docs)
-            .map_err(|e| e.to_string())?;
-
-        let http_client = reqwest::Client::builder()
-            .user_agent("Inkant-Desktop/0.1")
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(20))
-            .pool_max_idle_per_host(8)
-            .build()
-            .map_err(|e| format!("failed to build shared HTTP client: {e}"))?;
+        let search = if defer_index {
+            SearchEngine::from_docs(&docs)
+        } else {
+            let mut engine = SearchEngine::default();
+            // Incremental hash-diffed sync at startup (never wipes unchanged FTS5 rows).
+            engine
+                .sync_index(&mut conn, &docs)
+                .map_err(|e| e.to_string())?;
+            engine
+        };
 
         let snapshot = Arc::new(VaultSnapshot::from_docs(docs));
         Ok(Arc::new(Self {
@@ -233,13 +443,143 @@ impl AppState {
             db: Mutex::new(conn),
             self_writes: Mutex::new(SelfWriteFilter::default()),
             foreground_window: Mutex::new(None),
-            http_client,
             provider_key_cache: RwLock::new(HashMap::new()),
+            git_cache: Mutex::new(HashMap::new()),
+            active_llm_runs: Mutex::new(HashMap::new()),
+            hotkey_status: Mutex::new((false, None)),
+            paste_in_flight: AtomicUsize::new(0),
         }))
+    }
+
+    /// Runs the deferred initial FTS5 `sync_index` and warms up the `JIEBA` dictionary on a
+    /// background thread so the very first Spotlight keystroke has zero 200-350ms stall (#41 Opt#3).
+    fn run_background_warmup(&self) -> Result<usize, String> {
+        let count = self.sync_from_disk()?;
+        // Ensure `JIEBA` is initialized even on warm starts where 0 documents changed.
+        let _ = tokenize_for_fts5_fast("inkant 墨咒 搜索预热");
+        Ok(count)
     }
 
     fn snapshot(&self) -> Arc<VaultSnapshot> {
         Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn set_hotkey_status(&self, registered: bool, error: Option<String>) {
+        *self.hotkey_status.lock().unwrap_or_else(|e| e.into_inner()) = (registered, error);
+    }
+
+    fn get_hotkey_status(&self) -> (bool, Option<String>) {
+        self.hotkey_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Registers a new cancellable LLM run under leaf lock `active_llm_runs` with an RAII
+    /// Drop guard preventing leaks on completion, error, or future cancellation.
+    fn register_llm_run(
+        self: &Arc<Self>,
+        run_id: String,
+    ) -> (watch::Receiver<bool>, ActiveRunGuard) {
+        let (tx, rx) = watch::channel(false);
+        {
+            let mut runs = self
+                .active_llm_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = runs.insert(run_id.clone(), tx.clone()) {
+                let _ = prev.send(true);
+            }
+        }
+        (
+            rx,
+            ActiveRunGuard {
+                state: Arc::clone(self),
+                run_id,
+                tx,
+            },
+        )
+    }
+
+    /// Signals cancellation for an active LLM run (`true` if found, `false` otherwise).
+    fn cancel_llm_run(&self, run_id: &str) -> bool {
+        let runs = self
+            .active_llm_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = runs.get(run_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns cached `(branch, diff)` for `repo_path` when within 1.5s TTL and `.git/HEAD` +
+    /// `.git/index` mtimes match; otherwise spawns `git` outside the lock and refreshes cache (#41 Opt#4).
+    fn get_git_context_cached(&self, repo_path: &Path) -> (String, String) {
+        let key = normalize_watch_path(repo_path)
+            .to_string_lossy()
+            .into_owned();
+        let (head_mtime, index_mtime) = read_git_state_mtimes(repo_path);
+
+        {
+            let cache = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&key)
+                && entry.cached_at.elapsed() < GIT_CACHE_TTL
+                && entry.head_mtime == head_mtime
+                && entry.index_mtime == index_mtime
+            {
+                return (entry.branch.clone(), entry.diff.clone());
+            }
+        }
+
+        let (branch, diff) = read_pinned_git_context(repo_path);
+        self.store_git_cache_entry(key, branch.clone(), diff.clone(), head_mtime, index_mtime);
+        (branch, diff)
+    }
+
+    /// Validates `repo_path` is a real Git repository, reads fresh `(branch, diff)`, and populates
+    /// `git_cache` so subsequent live-preview keystrokes hit memory with zero `git` spawns.
+    fn refresh_git_context(&self, repo_path: &Path) -> Result<(String, String), String> {
+        verify_git_repository(repo_path)?;
+        let key = normalize_watch_path(repo_path)
+            .to_string_lossy()
+            .into_owned();
+        let (head_mtime, index_mtime) = read_git_state_mtimes(repo_path);
+        let (branch, diff) = read_pinned_git_context(repo_path);
+        self.store_git_cache_entry(key, branch.clone(), diff.clone(), head_mtime, index_mtime);
+        Ok((branch, diff))
+    }
+
+    fn store_git_cache_entry(
+        &self,
+        key: String,
+        branch: String,
+        diff: String,
+        head_mtime: Option<SystemTime>,
+        index_mtime: Option<SystemTime>,
+    ) {
+        let mut cache = self.git_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= GIT_CACHE_MAX_ENTRIES
+            && !cache.contains_key(&key)
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.cached_at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            key,
+            CachedGitContext {
+                branch,
+                diff,
+                head_mtime,
+                index_mtime,
+                cached_at: Instant::now(),
+            },
+        );
     }
 
     /// Incrementally synchronizes SQLite, in-memory `SearchEngine`, and `VaultSnapshot`
@@ -268,9 +608,19 @@ impl AppState {
         Ok(count)
     }
 
-    /// Records the precomputed Blake3 hash in `self_writes` before atomic disk write so the
+    /// Creates missing parent directories FIRST (fixing `#41 Med#8` for new Skill/Rule/Pack dirs)
+    /// and records the precomputed Blake3 hash in `self_writes` before atomic disk write so the
     /// zero-polling `VaultWatcher` thread never triggers a redundant self-write sync loop.
     fn write_tracked(&self, target: &Path, content: &str, hash: String) -> Result<String, String> {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create parent directory `{}`: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+
         let norm_target = normalize_watch_path(target);
         let parent_canonical = target
             .parent()
@@ -332,9 +682,9 @@ impl AppState {
         false
     }
 
-    fn record_usage_internal(&self, asset_id: &str) -> Result<(), String> {
+    fn record_usage_internal(&self, asset_id: &str, chars_saved: u64) -> Result<(), String> {
         let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        record_asset_usage(&conn, asset_id).map_err(|e| e.to_string())?;
+        record_asset_usage_with_chars(&conn, asset_id, chars_saved).map_err(|e| e.to_string())?;
         let mut search = self.search.write().unwrap_or_else(|e| e.into_inner());
         search.record_local_use(asset_id);
         Ok(())
@@ -348,6 +698,8 @@ pub struct AppBootstrapInfo {
     pub default_hotkey: &'static str,
     pub vault_path: String,
     pub diagnostics: OsDiagnostics,
+    pub hotkey_registered: bool,
+    pub hotkey_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -375,6 +727,8 @@ pub struct SaveAssetPayload {
     pub description: Option<String>,
     pub variables: Vec<VariableSpec>,
     pub body: String,
+    #[serde(default)]
+    pub pinned: bool,
     pub snapshot_label: Option<String>,
 }
 
@@ -384,6 +738,13 @@ pub struct GitRepoPreview {
     pub branch: String,
     pub diff_bytes: usize,
     pub diff_preview: String,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PasteOutcome {
+    pub pasted: bool,
+    pub restore_outcome: RestoreOutcome,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -649,8 +1010,8 @@ fn verify_file_inside_vault(vault_dir: &Path, candidate: &Path) -> Result<PathBu
 /// - Validates `payload.id` via `validate_asset_id` and blocks case-insensitive collisions
 /// - Reuses existing file path when `kind` is unchanged and migrates + deletes old file on change
 /// - Writes atomically with `SelfWriteFilter` tracking
-/// - Records snapshot + incrementally upserts SQLite/SearchEngine
-/// - Builds new single-copy `VaultSnapshot` via O(1) `with_upserted` OUTSIDE `snapshot.write()`.
+/// - Records pre-edit baseline snapshot if none existed yet (#41 High#6), then records new body snapshot
+/// - Incrementally upserts SQLite/SearchEngine and builds new `VaultSnapshot` OUTSIDE `snapshot.write()`.
 fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<PromptDoc, String> {
     validate_asset_id(&payload.id).map_err(|e| e.to_string())?;
     let _write_guard = state
@@ -659,30 +1020,33 @@ fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<Pr
         .unwrap_or_else(|e| e.into_inner());
 
     let old_snap = state.snapshot();
-    let (dest, old_path_to_remove) = if let Some(existing) = old_snap.get_ci(&payload.id) {
-        if existing.frontmatter.id != payload.id {
-            return Err(format!(
-                "Asset ID `{}` collides with existing asset `{}` (case-insensitive)",
-                payload.id, existing.frontmatter.id
-            ));
-        }
-        if existing.frontmatter.kind == payload.kind {
-            (existing.path.clone(), None)
-        } else {
-            let migrated = canonical_asset_path(&state.vault_dir, &payload.id, payload.kind);
-            let old = if existing.path != migrated {
-                Some((existing.path.clone(), existing.frontmatter.kind))
+    let (dest, old_path_to_remove, existing_baseline) =
+        if let Some(existing) = old_snap.get_ci(&payload.id) {
+            if existing.frontmatter.id != payload.id {
+                return Err(format!(
+                    "Asset ID `{}` collides with existing asset `{}` (case-insensitive)",
+                    payload.id, existing.frontmatter.id
+                ));
+            }
+            let baseline = Some(existing.body.clone());
+            if existing.frontmatter.kind == payload.kind {
+                (existing.path.clone(), None, baseline)
             } else {
-                None
-            };
-            (migrated, old)
-        }
-    } else {
-        (
-            canonical_asset_path(&state.vault_dir, &payload.id, payload.kind),
-            None,
-        )
-    };
+                let migrated = canonical_asset_path(&state.vault_dir, &payload.id, payload.kind);
+                let old = if existing.path != migrated {
+                    Some((existing.path.clone(), existing.frontmatter.kind))
+                } else {
+                    None
+                };
+                (migrated, old, baseline)
+            }
+        } else {
+            (
+                canonical_asset_path(&state.vault_dir, &payload.id, payload.kind),
+                None,
+                None,
+            )
+        };
 
     let mut doc = PromptDoc {
         frontmatter: AssetFrontmatter {
@@ -693,6 +1057,7 @@ fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<Pr
             tags: payload.tags,
             description: payload.description,
             variables: payload.variables,
+            pinned: payload.pinned,
         },
         body: payload.body,
         path: dest.clone(),
@@ -717,6 +1082,27 @@ fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<Pr
     // Persistent WAL snapshot + incremental O(1) upsert into SQLite & SearchEngine.
     {
         let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        mark_starter_seeded(&conn);
+        // Preserve the original pre-edit body as a baseline snapshot on first edit of
+        // starter/imported cards so Time-Machine can always roll back to the untouched version (#41 High#6).
+        if let Some(ref baseline_body) = existing_baseline {
+            let has_history = list_snapshots(&conn, &doc.frontmatter.id)
+                .map(|snaps| !snaps.is_empty())
+                .unwrap_or(false);
+            if !has_history
+                && let Err(err) = record_snapshot(
+                    &conn,
+                    &doc.frontmatter.id,
+                    baseline_body,
+                    Some("首次修改前原版"),
+                )
+            {
+                tracing::warn!(
+                    "Failed to record baseline snapshot for `{}`: {err}",
+                    doc.frontmatter.id
+                );
+            }
+        }
         if let Err(err) = record_snapshot(
             &conn,
             &doc.frontmatter.id,
@@ -741,8 +1127,49 @@ fn save_asset_in_state(state: &AppState, payload: SaveAssetPayload) -> Result<Pr
     Ok(doc)
 }
 
+/// Atomically toggles `frontmatter.pinned` on disk, SQLite, `SearchEngine`, and `VaultSnapshot`
+/// under `vault_write_lock` (`#39 P0-3`).
+fn toggle_asset_pin_in_state(
+    state: &AppState,
+    id: &str,
+    pinned: bool,
+) -> Result<PromptDoc, String> {
+    validate_asset_id(id).map_err(|e| e.to_string())?;
+    let _write_guard = state
+        .vault_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let old_snap = state.snapshot();
+    let mut doc = old_snap
+        .get(id)
+        .cloned()
+        .ok_or_else(|| format!("Asset `{id}` not found"))?;
+
+    if doc.path.exists() || fs::symlink_metadata(&doc.path).is_ok() {
+        verify_file_inside_vault(&state.vault_dir, &doc.path)?;
+    }
+
+    doc.frontmatter.pinned = pinned;
+    let md = doc.to_markdown().map_err(|e| e.to_string())?;
+    let hash = blake3::hash(md.as_bytes()).to_hex().to_string();
+    doc.content_hash = state.write_tracked(&doc.path, &md, hash)?;
+
+    {
+        let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let mut search = state.search.write().unwrap_or_else(|e| e.into_inner());
+        search
+            .upsert_doc(&mut conn, &doc)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let next_snap = Arc::new(old_snap.with_upserted(doc.clone()));
+    *state.snapshot.write().unwrap_or_else(|e| e.into_inner()) = next_snap;
+    Ok(doc)
+}
+
 /// Core `delete_asset` implementation with `vault_write_lock` serialization, strict vault
-/// containment & symlink escape checks, and O(1) zero-parse snapshot removal.
+/// containment & symlink escape checks, orphan snapshot cleanup (#41 Med#2), and O(1) snapshot removal.
 fn delete_asset_in_state(state: &AppState, id: &str) -> Result<(), String> {
     validate_asset_id(id).map_err(|e| e.to_string())?;
     let _write_guard = state
@@ -770,6 +1197,9 @@ fn delete_asset_in_state(state: &AppState, id: &str) -> Result<(), String> {
 
     {
         let mut conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = conn.execute("DELETE FROM snapshots WHERE asset_id = ?1", params![id]) {
+            tracing::warn!("Failed to purge snapshots for deleted asset `{id}`: {err}");
+        }
         let mut search = state.search.write().unwrap_or_else(|e| e.into_inner());
         search
             .remove_doc(&mut conn, id)
@@ -783,15 +1213,70 @@ fn delete_asset_in_state(state: &AppState, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Core `render_prompt` implementation using in-memory `VaultSnapshot` and `render_fast`:
-/// - Lazy git execution only when the expanded template references `git.`
+/// Checks whether `body` or any transitively `@include(slug)`'d asset references `git.` or `git[`.
+fn template_tree_references_git(root_id: &str, body: &str, snap: &VaultSnapshot) -> bool {
+    fn visit(
+        source: &str,
+        snap: &VaultSnapshot,
+        visited: &mut HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        if source.contains("git.") || source.contains("git[") {
+            return true;
+        }
+        if depth >= 16 || !source.contains("@include(") {
+            return false;
+        }
+        let mut rest = source;
+        while let Some(pos) = rest.find("@include(") {
+            let after = &rest[pos + 9..];
+            if let Some(close) = after.find(')') {
+                let slug = after[..close].trim();
+                if !slug.is_empty()
+                    && visited.insert(slug.to_string())
+                    && let Some(doc) = snap.get(slug)
+                    && visit(&doc.body, snap, visited, depth + 1)
+                {
+                    return true;
+                }
+                rest = &after[close + 1..];
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    let mut visited = HashSet::new();
+    visited.insert(root_id.to_string());
+    visit(body, snap, &mut visited, 0)
+}
+
+fn pick_non_colliding_var(base: &str, vars: &HashMap<String, String>, body: &str) -> String {
+    if !vars.contains_key(base) && !body.contains(base) {
+        return base.to_string();
+    }
+    for n in 1usize.. {
+        let candidate = format!("{base}_{n}");
+        if !vars.contains_key(&candidate) && !body.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Core `render_prompt` implementation using in-memory `VaultSnapshot`, 1.5s TTL Git cache,
+/// and `render_fast`:
+/// - Lazy + cached Git execution ONLY when the expanded template references `git.*` (#41 Opt#4)
+/// - Injects cached Git strings via SSTI-safe Jinja variables + single-line `{% set git = ... %}`
+///   so `render_fast` spawns ZERO `git` subprocesses on keystroke cache hits
 /// - Community pack cards (living under `vault/packs/`) receive `base_dir: None` so they
 ///   can NEVER read local files via `{{file:...}}`.
 fn render_prompt_in_state(
     state: &AppState,
     id: &str,
     body: &str,
-    variables: HashMap<String, String>,
+    mut variables: HashMap<String, String>,
     clipboard: Option<String>,
     pinned_git_repo: Option<String>,
     readable_url_text: Option<String>,
@@ -800,18 +1285,29 @@ fn render_prompt_in_state(
     let is_pack_asset = snap
         .get(id)
         .is_some_and(|doc| is_community_pack_doc(&state.vault_dir, &doc.path));
-    let pinned_git_repo_path =
-        if body.contains("git.") || body.contains("git[") || body.contains("@include(") {
-            pinned_git_repo
-                .as_deref()
-                .and_then(|raw| expand_user_path(raw).ok())
-        } else {
-            None
-        };
+
+    let effective_body: std::borrow::Cow<'_, str> = if let Some(raw_repo) =
+        pinned_git_repo.as_deref().filter(|s| !s.trim().is_empty())
+        && template_tree_references_git(id, body, &snap)
+        && let Ok(repo_path) = expand_user_path(raw_repo)
+        && repo_path.is_dir()
+    {
+        let (git_branch, git_diff) = state.get_git_context_cached(&repo_path);
+        let branch_key = pick_non_colliding_var("__inkant_git_branch", &variables, body);
+        let diff_key = pick_non_colliding_var("__inkant_git_diff", &variables, body);
+        variables.insert(branch_key.clone(), git_branch);
+        variables.insert(diff_key.clone(), git_diff);
+        std::borrow::Cow::Owned(format!(
+            "{{% set git = {{\"branch\": {branch_key}, \"diff\": {diff_key}}} %}}{body}"
+        ))
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    };
+
     let ctx = RenderContext {
         variables,
         clipboard,
-        pinned_git_repo: pinned_git_repo_path,
+        pinned_git_repo: None,
         readable_url_text,
         base_dir: if is_pack_asset {
             None
@@ -819,7 +1315,7 @@ fn render_prompt_in_state(
             Some(state.vault_dir.clone())
         },
     };
-    let out = render_fast(id, body, &ctx, &|slug| {
+    let out = render_fast(id, effective_body.as_ref(), &ctx, &|slug| {
         snap.get(slug).map(|d| d.body.clone())
     })
     .map_err(|e| e.to_string())?;
@@ -837,6 +1333,80 @@ fn render_prompt_in_state(
         resolved_includes: out.resolved_includes,
         sensitive_findings,
     })
+}
+
+/// Evaluates static template health (`@include` graph, Jinja syntax, variable hygiene),
+/// privacy findings, 0-100 quality score, and 5-model input cost radar in `<1ms` with zero disk I/O.
+fn lint_prompt_health_in_state(
+    state: &AppState,
+    id: &str,
+    body: &str,
+    variables: &[VariableSpec],
+) -> PromptHealthReport {
+    let snap = state.snapshot();
+    let tmpl = inspect_template_health(id, body, variables, &|slug| {
+        snap.get(slug).map(|d| d.body.clone())
+    });
+    let sensitive = scan_sensitive_data(body);
+    evaluate_prompt_health(body, &tmpl, &sensitive)
+}
+
+fn get_vault_stats_in_state(state: &AppState) -> Result<VaultStats, String> {
+    let snap = state.snapshot();
+    let docs: Vec<PromptDoc> = snap.summaries.iter().map(|s| s.doc.clone()).collect();
+    let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    query_vault_stats(&conn, &docs, 10).map_err(|e| e.to_string())
+}
+
+fn reset_vault_stats_in_state(state: &AppState) -> Result<(), String> {
+    let _write_guard = state
+        .vault_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let snap = state.snapshot();
+    let docs: Vec<PromptDoc> = snap.summaries.iter().map(|s| s.doc.clone()).collect();
+    {
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        reset_usage_stats(&conn).map_err(|e| e.to_string())?;
+        // Reset in-memory `HotEntry.use_count` / `last_used_at` immediately so `frequent_only`
+        // and frecency ranking reflect the reset without waiting for a restart.
+        let mut search = state.search.write().unwrap_or_else(|e| e.into_inner());
+        *search = SearchEngine::from_docs(&docs);
+    }
+    Ok(())
+}
+
+fn export_vault_backup_in_state(state: &AppState) -> Result<String, String> {
+    let _write_guard = state
+        .vault_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let backup = export_vault_backup(&state.vault_dir, Some(&conn)).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())
+}
+
+fn import_vault_backup_in_state(
+    state: &AppState,
+    json_payload: &str,
+    conflict: &str,
+) -> Result<BackupRestoreReport, String> {
+    let policy = ConflictPolicy::parse_str(conflict).map_err(|e| e.to_string())?;
+    let _write_guard = state
+        .vault_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let report = {
+        let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let rep = restore_vault_backup(json_payload, &state.vault_dir, Some(&conn), policy)
+            .map_err(|e| e.to_string())?;
+        if rep.imported > 0 {
+            mark_starter_seeded(&conn);
+        }
+        rep
+    };
+    let _ = state.sync_from_disk_locked()?;
+    Ok(report)
 }
 
 fn export_skill_in_state(state: &AppState, id: &str, target_dir: &str) -> Result<String, String> {
@@ -973,8 +1543,8 @@ fn check_http_success_status(status: reqwest::StatusCode, context: &str) -> Resu
 /// Validates a single GitHub Contents API entry:
 /// - `entry["type"] == "file"`
 /// - Safe Markdown filename (`is_safe_pack_filename`)
-/// - `download_url` strictly starts with `https://raw.githubusercontent.com/{owner}/{repo}/`
-///   with valid HTTPS URL, exact host `raw.githubusercontent.com`, no credentials, and no `..`.
+/// - `download_url` is strictly HTTPS on `raw.githubusercontent.com` with no credentials,
+///   no `.`/`..` path segments, and case-insensitive `{owner}/{repo}` prefix matching (#41 Med#5).
 fn validate_pack_entry(
     owner: &str,
     repo: &str,
@@ -988,10 +1558,6 @@ fn validate_pack_entry(
         return None;
     }
     let download_url = entry["download_url"].as_str()?;
-    let expected_prefix = format!("https://raw.githubusercontent.com/{owner}/{repo}/");
-    if !download_url.starts_with(&expected_prefix) {
-        return None;
-    }
     let parsed = url::Url::parse(download_url).ok()?;
     if parsed.scheme() != "https"
         || parsed.host_str() != Some("raw.githubusercontent.com")
@@ -1000,13 +1566,44 @@ fn validate_pack_entry(
     {
         return None;
     }
-    if parsed
-        .path_segments()
-        .is_some_and(|mut segs| segs.any(|s| s == ".." || s == "."))
-    {
+    let segs: Vec<&str> = parsed.path_segments()?.collect();
+    if segs.len() < 4 {
+        return None;
+    }
+    if segs.iter().any(|&s| s.is_empty() || s == ".." || s == ".") {
+        return None;
+    }
+    if !segs[0].eq_ignore_ascii_case(owner) || !segs[1].eq_ignore_ascii_case(repo) {
         return None;
     }
     Some((name.to_string(), download_url.to_string()))
+}
+
+/// Returns `true` when `doc_path` already belongs to the target `packs/{owner}-{repo}` folder
+/// (case-insensitive) so reinstalling the same pack updates in-place without self-colliding (#41 Med#5).
+fn is_doc_in_pack_folder(vault_dir: &Path, doc_path: &Path, pack_folder_name: &str) -> bool {
+    let rel = doc_path.strip_prefix(vault_dir).unwrap_or(doc_path);
+    let mut comps = rel.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(packs)), Some(Component::Normal(folder)))
+            if packs.eq_ignore_ascii_case("packs")
+                && folder.eq_ignore_ascii_case(pack_folder_name)
+    )
+}
+
+/// Collects lowercased IDs of all vault assets EXCEPT those belonging to `pack_folder_name`,
+/// preventing a pack re-install from colliding with its own previous cards (#41 Med#5).
+fn collect_used_ids_excluding_pack(
+    vault_dir: &Path,
+    snap: &VaultSnapshot,
+    pack_folder_name: &str,
+) -> HashSet<String> {
+    snap.summaries
+        .iter()
+        .filter(|s| !is_doc_in_pack_folder(vault_dir, &s.doc.path, pack_folder_name))
+        .map(|s| s.doc.frontmatter.id.to_ascii_lowercase())
+        .collect()
 }
 
 /// Parses and validates a downloaded pack Markdown document, ensuring:
@@ -1177,36 +1774,376 @@ fn validate_arena_model_ids(model_ids: Vec<String>) -> Result<Vec<String>, Strin
     Ok(unique)
 }
 
+enum PreparedArenaSlot {
+    Ready {
+        index: usize,
+        request: CompletionRequest,
+    },
+    Failed {
+        index: usize,
+        result: ArenaEntryResult,
+    },
+}
+
+/// Resolves Arena model profiles & BYOK keys with strict per-model fault isolation:
+/// a missing API key or OS keyring failure for one model produces an isolated error slot
+/// without aborting sibling models in the same Arena run (#41 High#4).
+fn prepare_arena_slots<S: SecretStore>(
+    store: &S,
+    model_ids: &[String],
+    user_prompt: &str,
+    system_prompt: Option<&str>,
+) -> Vec<PreparedArenaSlot> {
+    let all = default_model_profiles();
+    let mut slots = Vec::with_capacity(model_ids.len());
+    for (index, id) in model_ids.iter().enumerate() {
+        let Some(profile) = all.iter().find(|m| m.id == *id).cloned() else {
+            slots.push(PreparedArenaSlot::Failed {
+                index,
+                result: ArenaEntryResult {
+                    model_id: id.clone(),
+                    display_name: id.clone(),
+                    ok: None,
+                    error: Some(format!("Unknown model `{id}`")),
+                },
+            });
+            continue;
+        };
+
+        let api_key = if profile.provider.requires_api_key() {
+            match store.get_secret(profile.provider.keyring_account()) {
+                Ok(Some(secret)) if !secret.trim().is_empty() => Some(secret),
+                Ok(_) => {
+                    slots.push(PreparedArenaSlot::Failed {
+                        index,
+                        result: ArenaEntryResult {
+                            model_id: profile.id.clone(),
+                            display_name: profile.display_name.clone(),
+                            ok: None,
+                            error: Some(format!(
+                                "Provider not configured or missing API key: {}",
+                                profile.display_name
+                            )),
+                        },
+                    });
+                    continue;
+                }
+                Err(err) => {
+                    slots.push(PreparedArenaSlot::Failed {
+                        index,
+                        result: ArenaEntryResult {
+                            model_id: profile.id.clone(),
+                            display_name: profile.display_name.clone(),
+                            ok: None,
+                            error: Some(format!(
+                                "Failed to read API key for {}: {err}",
+                                profile.display_name
+                            )),
+                        },
+                    });
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+
+        slots.push(PreparedArenaSlot::Ready {
+            index,
+            request: CompletionRequest {
+                model: profile,
+                api_key,
+                system_prompt: system_prompt.map(str::to_string),
+                user_prompt: user_prompt.to_string(),
+                temperature: Some(0.3),
+            },
+        });
+    }
+    slots
+}
+
+/// Zero-dependency RFC 4648 Base64 decoder with strict character/padding validation and
+/// hard `max_bytes` cap (supports optional `data:...;base64,` URI prefixes and whitespace).
+fn decode_base64_bounded(raw: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    let payload = if trimmed.starts_with("data:")
+        && let Some((header, rest)) = trimmed.split_once(',')
+        && header.to_ascii_lowercase().contains(";base64")
+    {
+        rest
+    } else {
+        trimmed
+    };
+
+    let mut clean: Vec<u8> =
+        Vec::with_capacity(payload.len().min(max_bytes.saturating_mul(4) / 3 + 4));
+    let max_encoded = (max_bytes / 3 + 2).saturating_mul(4);
+    for b in payload.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if clean.len() >= max_encoded {
+            return Err(format!("Base64 payload exceeds {max_bytes} byte limit"));
+        }
+        clean.push(b);
+    }
+
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !clean.len().is_multiple_of(4) {
+        return Err("Invalid Base64 payload length".to_string());
+    }
+
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let (chunks, _) = clean.as_chunks::<4>();
+    let last_idx = chunks.len() - 1;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx == last_idx;
+        let a = val(chunk[0]).ok_or_else(|| "Invalid Base64 character".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "Invalid Base64 character".to_string())?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && !is_last {
+            return Err("Invalid Base64 padding in non-final block".to_string());
+        }
+        if c_pad && !d_pad {
+            return Err("Malformed Base64 padding".to_string());
+        }
+
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            let c = val(chunk[2]).ok_or_else(|| "Invalid Base64 character".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if !d_pad {
+                let d = val(chunk[3]).ok_or_else(|| "Invalid Base64 character".to_string())?;
+                out.push((c << 6) | d);
+            }
+        }
+        if out.len() > max_bytes {
+            return Err(format!("Decoded binary exceeds {max_bytes} byte limit"));
+        }
+    }
+    Ok(out)
+}
+
+fn extension_for_mime(mime: &str) -> &'static str {
+    let base = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => "png",
+        "image/svg+xml" => "svg",
+        "application/json" => "json",
+        "text/markdown" => "md",
+        "text/csv" => "csv",
+        _ => "txt",
+    }
+}
+
+/// Strictly validates and sanitizes a user/frontend-suggested export filename against traversal,
+/// hidden files, NTFS ADS/drive prefixes, control chars, executable extensions, and Windows
+/// reserved device names.
+fn sanitize_export_filename(suggested_name: &str, mime: &str) -> Result<String, String> {
+    let trimmed = suggested_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Export filename must be between 1 and 128 characters".to_string());
+    }
+    if trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err(format!("Unsafe export filename `{trimmed}`"));
+    }
+    if is_windows_reserved_name(trimmed) {
+        return Err(format!("Reserved export filename `{trimmed}`"));
+    }
+
+    let final_name = if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+        if stem.is_empty() || is_windows_reserved_name(stem) {
+            return Err(format!("Invalid export filename stem `{trimmed}`"));
+        }
+        let ext_lower = ext.to_ascii_lowercase();
+        if !matches!(
+            ext_lower.as_str(),
+            "png" | "svg" | "json" | "md" | "txt" | "csv"
+        ) {
+            return Err(format!(
+                "Unsupported export file extension `.{ext_lower}` (allowed: png, svg, json, md, txt, csv)"
+            ));
+        }
+        format!("{stem}.{ext_lower}")
+    } else {
+        format!("{trimmed}.{}", extension_for_mime(mime))
+    };
+
+    if is_windows_reserved_name(&final_name) {
+        return Err(format!("Reserved export filename `{final_name}`"));
+    }
+    Ok(final_name)
+}
+
+/// Decodes bounded Base64 data and saves it atomically (`create_new` collision avoidance +
+/// symlink guard) inside `dest_dir`, returning the written path.
+fn save_binary_file_to_dir(
+    dest_dir: &Path,
+    suggested_name: &str,
+    base64_data: &str,
+    mime: &str,
+) -> Result<PathBuf, String> {
+    let safe_name = sanitize_export_filename(suggested_name, mime)?;
+    let bytes = decode_base64_bounded(base64_data, MAX_BINARY_EXPORT_BYTES)?;
+
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        format!(
+            "failed to prepare export directory `{}`: {e}",
+            dest_dir.display()
+        )
+    })?;
+    verify_no_symlink_ancestors(&dest_dir.join(&safe_name))?;
+
+    let (stem, ext) = safe_name.rsplit_once('.').unwrap_or((&safe_name, "bin"));
+    for attempt in 0usize..1000 {
+        let candidate_name = if attempt == 0 {
+            safe_name.clone()
+        } else {
+            format!("{stem}-{}.{ext}", attempt + 1)
+        };
+        let candidate = dest_dir.join(&candidate_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(&bytes)
+                    .map_err(|e| format!("failed to write exported file: {e}"))?;
+                let _ = file.sync_all();
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create exported file `{}`: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err("Failed to allocate unique export filename after 1000 attempts".to_string())
+}
+
+fn show_spotlight_window(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("spotlight") else {
+        return;
+    };
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        let fg = platform::capture_active_foreground_window();
+        *state
+            .foreground_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = fg;
+    }
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+    let _ = win.emit("spotlight-shown", ());
+}
+
+/// Toggles the resident Spotlight window: hides ONLY when both visible AND focused;
+/// if visible but unfocused (user clicked another app), raises & focuses immediately
+/// instead of requiring two `Alt+Space` presses (#41 Med#7).
 fn toggle_spotlight_window(app: &AppHandle) {
     let Some(win) = app.get_webview_window("spotlight") else {
         return;
     };
     let visible = win.is_visible().unwrap_or(false);
-    if visible {
+    let focused = win.is_focused().unwrap_or(false);
+    if visible && focused {
         let _ = win.hide();
     } else {
-        if let Some(state) = app.try_state::<Arc<AppState>>() {
-            let fg = platform::capture_active_foreground_window();
-            *state
-                .foreground_window
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = fg;
-        }
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-        let _ = win.emit("spotlight-shown", ());
+        show_spotlight_window(app);
     }
+}
+
+/// Installs a lightweight native system tray menu (Show Spotlight / Open Studio / Quit)
+/// so Spotlight is never stranded as an unreachable background process if `Alt+Space` fails (#41 High#1).
+fn setup_system_tray(app: &tauri::App) -> Result<(), tauri::Error> {
+    let item_spotlight = MenuItem::with_id(
+        app,
+        "tray_spotlight",
+        "唤起 Spotlight（墨咒）",
+        true,
+        None::<&str>,
+    )?;
+    let item_studio =
+        MenuItem::with_id(app, "tray_studio", "打开 Studio 工作台", true, None::<&str>)?;
+    let item_quit = MenuItem::with_id(app, "tray_quit", "退出 Inkant", true, None::<&str>)?;
+
+    let menu = Menu::with_items(app, &[&item_spotlight, &item_studio, &item_quit])?;
+    let mut builder = TrayIconBuilder::with_id("inkant-tray")
+        .menu(&menu)
+        .tooltip("Inkant（墨咒）")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id().as_ref() {
+            "tray_spotlight" => show_spotlight_window(app_handle),
+            "tray_studio" => {
+                let _ = open_studio_window(app_handle.clone(), None);
+            }
+            "tray_quit" => app_handle.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_spotlight_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _tray = builder.build(app)?;
+    Ok(())
 }
 
 #[tauri::command]
 fn get_bootstrap_info(state: State<'_, Arc<AppState>>) -> AppBootstrapInfo {
+    let (hotkey_registered, hotkey_error) = state.get_hotkey_status();
     AppBootstrapInfo {
         version: env!("CARGO_PKG_VERSION"),
         os: std::env::consts::OS,
         default_hotkey: default_spotlight_hotkey(),
         vault_path: state.vault_dir.to_string_lossy().into_owned(),
         diagnostics: diagnose_os(),
+        hotkey_registered,
+        hotkey_error,
     }
 }
 
@@ -1222,6 +2159,10 @@ async fn seed_starter_cards_cmd(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let written = seed_starter_vault(&state.vault_dir).map_err(|e| e.to_string())?;
+        {
+            let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            mark_starter_seeded(&conn);
+        }
         let _ = state.sync_from_disk_locked()?;
         Ok(written)
     })
@@ -1241,17 +2182,21 @@ fn list_assets(state: State<'_, Arc<AppState>>) -> Result<Vec<AssetSummary>, Str
 async fn search_assets(
     state: State<'_, Arc<AppState>>,
     query: String,
+    limit: Option<usize>,
+    filter: Option<SearchFilter>,
 ) -> Result<Vec<SearchHit>, String> {
     let state = Arc::clone(&state);
+    let max_hits = limit.unwrap_or(40).clamp(1, 500);
+    let effective_filter = filter.unwrap_or_default();
     tokio::task::spawn_blocking(move || {
         if query.trim().is_empty() {
             let search = state.search.read().unwrap_or_else(|e| e.into_inner());
-            return Ok(search.search_hot_path("", 40));
+            return Ok(search.search_hot_path_filtered("", max_hits, &effective_filter));
         }
         let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let search = state.search.read().unwrap_or_else(|e| e.into_inner());
         search
-            .search_hybrid(&conn, &query, 40)
+            .search_hybrid_filtered(&conn, &query, max_hits, &effective_filter)
             .map_err(|e| e.to_string())
     })
     .await
@@ -1266,6 +2211,21 @@ async fn save_asset(
 ) -> Result<PromptDoc, String> {
     let state = Arc::clone(&state);
     let doc = tokio::task::spawn_blocking(move || save_asset_in_state(&state, payload))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = app.emit("vault-updated", ());
+    Ok(doc)
+}
+
+#[tauri::command]
+async fn toggle_asset_pin_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    pinned: bool,
+) -> Result<PromptDoc, String> {
+    let state = Arc::clone(&state);
+    let doc = tokio::task::spawn_blocking(move || toggle_asset_pin_in_state(&state, &id, pinned))
         .await
         .map_err(|e| e.to_string())??;
     let _ = app.emit("vault-updated", ());
@@ -1289,7 +2249,7 @@ async fn delete_asset(
 #[tauri::command]
 async fn record_use(state: State<'_, Arc<AppState>>, asset_id: String) -> Result<(), String> {
     let state = Arc::clone(&state);
-    tokio::task::spawn_blocking(move || state.record_usage_internal(&asset_id))
+    tokio::task::spawn_blocking(move || state.record_usage_internal(&asset_id, 0))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1300,7 +2260,7 @@ async fn paste_and_hide(
     state: State<'_, Arc<AppState>>,
     text: String,
     asset_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<PasteOutcome, String> {
     let state_arc = Arc::clone(&state);
     let fg = state_arc
         .foreground_window
@@ -1316,23 +2276,33 @@ async fn paste_and_hide(
         let _ = win.hide();
     }
 
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<PasteOutcome, String> {
+        let _paste_guard = PasteInFlightGuard::acquire(Arc::clone(&state_arc));
+        let chars_saved = text.chars().count() as u64;
         if let Some(ref id) = asset_id
             && !id.trim().is_empty()
-            && let Err(err) = state_arc.record_usage_internal(id)
+            && let Err(err) = state_arc.record_usage_internal(id, chars_saved)
         {
             tracing::debug!("paste_and_hide record_use skipped for `{id}`: {err}");
         }
         let outcome = platform::perform_os_paste(&text, fg.as_ref())?;
         tracing::debug!("paste_and_hide completed with outcome={outcome:?}");
-        Ok(())
+        Ok(PasteOutcome {
+            pasted: outcome != RestoreOutcome::KeptForManualPaste,
+            restore_outcome: outcome,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn read_clipboard_text() -> Result<Option<String>, String> {
+async fn read_clipboard_text(state: State<'_, Arc<AppState>>) -> Result<Option<String>, String> {
+    // Avoid reading back Inkant's own transient pasted prompt if Spotlight is re-opened
+    // during the 300-480ms delayed clipboard restore window (#41 Med#7).
+    if state.paste_in_flight.load(Ordering::Acquire) > 0 {
+        return Ok(None);
+    }
     let text = tokio::task::spawn_blocking(platform::read_system_clipboard_text)
         .await
         .ok()
@@ -1372,16 +2342,14 @@ async fn render_prompt(
 }
 
 #[tauri::command]
-async fn read_git_repo_info(repo_path: String) -> Result<GitRepoPreview, String> {
+async fn read_git_repo_info(
+    state: State<'_, Arc<AppState>>,
+    repo_path: String,
+) -> Result<GitRepoPreview, String> {
     let resolved = expand_user_path(&repo_path)?;
+    let state = Arc::clone(&state);
     tokio::task::spawn_blocking(move || {
-        if !resolved.is_dir() {
-            return Err(format!(
-                "Git repository directory does not exist: {}",
-                resolved.display()
-            ));
-        }
-        let (branch, diff) = read_pinned_git_context(&resolved);
+        let (branch, diff) = state.refresh_git_context(&resolved)?;
         let diff_bytes = diff.len();
         let diff_preview: String = diff.chars().take(1200).collect();
         Ok(GitRepoPreview {
@@ -1389,6 +2357,7 @@ async fn read_git_repo_info(repo_path: String) -> Result<GitRepoPreview, String>
             branch,
             diff_bytes,
             diff_preview,
+            diff,
         })
     })
     .await
@@ -1437,6 +2406,16 @@ async fn toggle_snapshot_star(
 }
 
 #[tauri::command]
+fn lint_prompt_health_cmd(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    body: String,
+    variables: Vec<VariableSpec>,
+) -> Result<PromptHealthReport, String> {
+    Ok(lint_prompt_health_in_state(&state, &id, &body, &variables))
+}
+
+#[tauri::command]
 async fn list_model_profiles_cmd(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<ModelProfileStatus>, String> {
@@ -1470,6 +2449,178 @@ async fn save_provider_key(
 #[tauri::command]
 fn polish_prompt_cmd(rough: String) -> PolishSuggestion {
     polish_prompt_local(&rough)
+}
+
+#[tauri::command]
+async fn stream_quick_completion_cmd(
+    state: State<'_, Arc<AppState>>,
+    run_id: String,
+    model_id: String,
+    user_prompt: String,
+    system_prompt: Option<String>,
+    on_event: Channel<LlmStreamEvent>,
+) -> Result<CompletionResult, String> {
+    let effective_run_id = if run_id.trim().is_empty() {
+        format!(
+            "quick-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        )
+    } else {
+        run_id
+    };
+
+    let state_arc = Arc::clone(&state);
+    // Register cancellation channel BEFORE keyring/network work to eliminate early-stop races (#39 P0-1).
+    let (cancel_rx, _run_guard) = state_arc.register_llm_run(effective_run_id.clone());
+
+    let Some(profile) = default_model_profiles()
+        .into_iter()
+        .find(|m| m.id == model_id)
+    else {
+        let message = format!("Unknown model `{model_id}`");
+        let _ = on_event.send(LlmStreamEvent::Error {
+            run_id: effective_run_id,
+            model_id,
+            message: message.clone(),
+        });
+        return Err(message);
+    };
+
+    let api_key = if profile.provider.requires_api_key() {
+        let account = profile.provider.keyring_account();
+        match tokio::task::spawn_blocking(move || OsKeyringStore.get_secret(account))
+            .await
+            .map_err(|e| e.to_string())
+        {
+            Ok(Ok(key)) => key,
+            Ok(Err(err)) => {
+                let message = format!("Failed to read API key for {}: {err}", profile.display_name);
+                let _ = on_event.send(LlmStreamEvent::Error {
+                    run_id: effective_run_id,
+                    model_id: profile.id,
+                    message: message.clone(),
+                });
+                return Err(message);
+            }
+            Err(err) => {
+                let _ = on_event.send(LlmStreamEvent::Error {
+                    run_id: effective_run_id,
+                    model_id: profile.id,
+                    message: err.clone(),
+                });
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    let req = CompletionRequest {
+        model: profile,
+        api_key,
+        system_prompt,
+        user_prompt,
+        temperature: Some(0.3),
+    };
+
+    stream_completion_cancellable(effective_run_id, &req, cancel_rx, move |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn stream_model_arena_cmd(
+    state: State<'_, Arc<AppState>>,
+    run_id: String,
+    model_ids: Vec<String>,
+    user_prompt: String,
+    system_prompt: Option<String>,
+    on_event: Channel<LlmStreamEvent>,
+) -> Result<Vec<ArenaEntryResult>, String> {
+    let unique_ids = validate_arena_model_ids(model_ids)?;
+    if unique_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let effective_run_id = if run_id.trim().is_empty() {
+        format!(
+            "arena-{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        )
+    } else {
+        run_id
+    };
+
+    let state_arc = Arc::clone(&state);
+    let (cancel_rx, _run_guard) = state_arc.register_llm_run(effective_run_id.clone());
+
+    let ids_for_lookup = unique_ids.clone();
+    let user_for_lookup = user_prompt.clone();
+    let sys_for_lookup = system_prompt.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_arena_slots(
+            &OsKeyringStore,
+            &ids_for_lookup,
+            &user_for_lookup,
+            sys_for_lookup.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut ordered_results: Vec<Option<ArenaEntryResult>> = vec![None; unique_ids.len()];
+    let mut ready_indices: Vec<usize> = Vec::new();
+    let mut ready_requests: Vec<CompletionRequest> = Vec::new();
+
+    for slot in prepared {
+        match slot {
+            PreparedArenaSlot::Ready { index, request } => {
+                ready_indices.push(index);
+                ready_requests.push(request);
+            }
+            PreparedArenaSlot::Failed { index, result } => {
+                let _ = on_event.send(LlmStreamEvent::Error {
+                    run_id: effective_run_id.clone(),
+                    model_id: result.model_id.clone(),
+                    message: result
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Model unavailable".to_string()),
+                });
+                ordered_results[index] = Some(result);
+            }
+        }
+    }
+
+    if !ready_requests.is_empty() {
+        let streamed = run_arena_streaming(
+            effective_run_id,
+            ready_requests,
+            cancel_rx,
+            Arc::new(move |ev| {
+                let _ = on_event.send(ev);
+            }),
+        )
+        .await;
+        for (idx, res) in ready_indices.into_iter().zip(streamed) {
+            ordered_results[idx] = Some(res);
+        }
+    }
+
+    Ok(ordered_results.into_iter().flatten().collect())
+}
+
+#[tauri::command]
+fn cancel_llm_run_cmd(state: State<'_, Arc<AppState>>, run_id: String) -> bool {
+    state.cancel_llm_run(&run_id)
 }
 
 #[tauri::command]
@@ -1512,41 +2663,47 @@ async fn run_model_arena_cmd(
     system_prompt: Option<String>,
 ) -> Result<Vec<ArenaEntryResult>, String> {
     let unique_ids = validate_arena_model_ids(model_ids)?;
-    let all = default_model_profiles();
-    let profiles: Vec<ModelProfile> = unique_ids
-        .into_iter()
-        .filter_map(|id| all.iter().find(|m| m.id == id).cloned())
-        .collect();
+    if unique_ids.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let resolved: Vec<(ModelProfile, Option<String>)> = tokio::task::spawn_blocking(move || {
-        let store = OsKeyringStore;
-        let mut out = Vec::with_capacity(profiles.len());
-        for profile in profiles {
-            let api_key = if profile.provider.requires_api_key() {
-                store
-                    .get_secret(profile.provider.keyring_account())
-                    .map_err(|e| e.to_string())?
-            } else {
-                None
-            };
-            out.push((profile, api_key));
-        }
-        Ok::<_, String>(out)
+    let ids_for_lookup = unique_ids.clone();
+    let user_for_lookup = user_prompt.clone();
+    let sys_for_lookup = system_prompt.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_arena_slots(
+            &OsKeyringStore,
+            &ids_for_lookup,
+            &user_for_lookup,
+            sys_for_lookup.as_deref(),
+        )
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?;
 
-    let requests: Vec<CompletionRequest> = resolved
-        .into_iter()
-        .map(|(model, api_key)| CompletionRequest {
-            model,
-            api_key,
-            system_prompt: system_prompt.clone(),
-            user_prompt: user_prompt.clone(),
-            temperature: Some(0.3),
-        })
-        .collect();
-    Ok(run_arena(requests).await)
+    let mut ordered_results: Vec<Option<ArenaEntryResult>> = vec![None; unique_ids.len()];
+    let mut ready_indices: Vec<usize> = Vec::new();
+    let mut ready_requests: Vec<CompletionRequest> = Vec::new();
+    for slot in prepared {
+        match slot {
+            PreparedArenaSlot::Ready { index, request } => {
+                ready_indices.push(index);
+                ready_requests.push(request);
+            }
+            PreparedArenaSlot::Failed { index, result } => {
+                ordered_results[index] = Some(result);
+            }
+        }
+    }
+
+    if !ready_requests.is_empty() {
+        let results = run_arena(ready_requests).await;
+        for (idx, res) in ready_indices.into_iter().zip(results) {
+            ordered_results[idx] = Some(res);
+        }
+    }
+
+    Ok(ordered_results.into_iter().flatten().collect())
 }
 
 #[tauri::command]
@@ -1616,6 +2773,10 @@ async fn import_assets_cmd(
             other => return Err(format!("Unsupported import format: {other}")),
         }
         .map_err(|e| e.to_string())?;
+        if !created.is_empty() {
+            let conn = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            mark_starter_seeded(&conn);
+        }
         let _ = state.sync_from_disk_locked()?;
         Ok(created.len())
     })
@@ -1624,6 +2785,80 @@ async fn import_assets_cmd(
 
     let _ = app.emit("vault-updated", ());
     Ok(count)
+}
+
+#[tauri::command]
+async fn get_vault_stats_cmd(state: State<'_, Arc<AppState>>) -> Result<VaultStats, String> {
+    let state = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || get_vault_stats_in_state(&state))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_vault_stats_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let state = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || reset_vault_stats_in_state(&state))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _ = app.emit("vault-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_vault_backup_cmd(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let state = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || export_vault_backup_in_state(&state))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_vault_backup_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    json_payload: String,
+    conflict: String,
+) -> Result<BackupRestoreReport, String> {
+    let state = Arc::clone(&state);
+    let report = tokio::task::spawn_blocking(move || {
+        import_vault_backup_in_state(&state, &json_payload, &conflict)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("vault-updated", ());
+    Ok(report)
+}
+
+#[tauri::command]
+async fn save_binary_file_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    suggested_name: String,
+    base64_data: String,
+    mime: String,
+) -> Result<String, String> {
+    let preferred_dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .filter(|dir| !dir.as_os_str().is_empty());
+    let fallback_dir = state.vault_dir.join("exports");
+
+    tokio::task::spawn_blocking(move || {
+        if let Some(ref dl_dir) = preferred_dir
+            && let Ok(saved) = save_binary_file_to_dir(dl_dir, &suggested_name, &base64_data, &mime)
+        {
+            return Ok(saved.to_string_lossy().into_owned());
+        }
+        let saved = save_binary_file_to_dir(&fallback_dir, &suggested_name, &base64_data, &mime)?;
+        Ok(saved.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn read_response_bounded(
@@ -1653,7 +2888,7 @@ async fn install_github_pack_cmd(
 ) -> Result<usize, String> {
     let (owner, repo) = parse_github_repo_slug(&repo_slug)?;
     let api_url = format!("https://api.github.com/repos/{owner}/{repo}/contents");
-    let client = state.http_client.clone();
+    let client = SHARED_HTTP_CLIENT.clone();
 
     let resp = client
         .get(&api_url)
@@ -1675,7 +2910,9 @@ async fn install_github_pack_cmd(
         .collect();
 
     if candidates.is_empty() {
-        return Ok(0);
+        return Err(format!(
+            "GitHub repository `{owner}/{repo}` contains no installable `.md` prompt files (README.md is excluded)"
+        ));
     }
 
     let downloaded: Vec<Result<(String, String), String>> = stream::iter(candidates)
@@ -1709,16 +2946,11 @@ async fn install_github_pack_cmd(
             .vault_write_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let pack_dir = state_arc
-            .vault_dir
-            .join("packs")
-            .join(format!("{owner}-{repo}"));
-        let mut used_ids: HashSet<String> = {
+        let pack_folder_name = format!("{owner}-{repo}");
+        let pack_dir = state_arc.vault_dir.join("packs").join(&pack_folder_name);
+        let mut used_ids = {
             let snap = state_arc.snapshot();
-            snap.summaries
-                .iter()
-                .map(|s| s.doc.frontmatter.id.to_ascii_lowercase())
-                .collect()
+            collect_used_ids_excluding_pack(&state_arc.vault_dir, &snap, &pack_folder_name)
         };
 
         // Stage and validate ALL downloaded pack docs in memory BEFORE writing anything to disk
@@ -1734,6 +2966,10 @@ async fn install_github_pack_cmd(
         for (dest, doc, final_md) in validated {
             let _ = state_arc.write_tracked(&dest, &final_md, doc.content_hash)?;
             written += 1;
+        }
+        if written > 0 {
+            let conn = state_arc.db.lock().unwrap_or_else(|e| e.into_inner());
+            mark_starter_seeded(&conn);
         }
         let _ = state_arc.sync_from_disk_locked()?;
         Ok(written)
@@ -1785,12 +3021,7 @@ fn close_studio_and_focus_spotlight(app: AppHandle) -> Result<(), String> {
     if let Some(studio) = app.get_webview_window("studio") {
         let _ = studio.close();
     }
-    if let Some(spotlight) = app.get_webview_window("spotlight") {
-        let _ = spotlight.unminimize();
-        let _ = spotlight.show();
-        let _ = spotlight.set_focus();
-        let _ = spotlight.emit("spotlight-shown", ());
-    }
+    show_spotlight_window(&app);
     Ok(())
 }
 
@@ -1801,17 +3032,34 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle();
             let vault_dir = resolve_persistent_vault_dir(handle);
-            let state = AppState::from_vault_dir(vault_dir)
+            // Instant millisecond cold-start via in-memory `SearchEngine::from_docs`;
+            // FTS5 `sync_index` & `JIEBA` warmup execute asynchronously below (#41 Opt#3).
+            let state = AppState::from_vault_dir_deferred(vault_dir)
                 .map_err(|e| std::io::Error::other(format!("Inkant vault init failed: {e}")))?;
             app.manage(Arc::clone(&state));
 
-            // Apply Windows Spotlight tool-window styling (`WS_EX_TOOLWINDOW`, clear `WS_EX_APPWINDOW`).
+            // Apply Windows Spotlight tool-window styling and intercept CloseRequested so clicking
+            // the window close button hides the resident Spotlight window instead of destroying it (#41 High#1).
             if let Some(spotlight) = app.get_webview_window("spotlight") {
                 platform::apply_spotlight_window_style(&spotlight);
+                let spotlight_handle = spotlight.clone();
+                spotlight.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = spotlight_handle.hide();
+                    }
+                });
             }
 
-            // Register global shortcut `Alt+Space` with graceful degradation if unavailable.
-            if let Err(err) = app.global_shortcut().on_shortcut(
+            // Initialize lightweight native system tray menu with graceful degradation on headless Linux.
+            if let Err(err) = setup_system_tray(app) {
+                tracing::warn!(
+                    "System tray initialization skipped (headless or unsupported desktop): {err}"
+                );
+            }
+
+            // Register global shortcut `Alt+Space` and expose registration status to frontend (#41 High#1).
+            match app.global_shortcut().on_shortcut(
                 default_spotlight_hotkey(),
                 |app_handle, _shortcut, event| {
                     if event.state == ShortcutState::Pressed {
@@ -1819,11 +3067,30 @@ pub fn run() {
                     }
                 },
             ) {
-                tracing::warn!(
-                    "Global shortcut `{}` registration skipped: {err}",
-                    default_spotlight_hotkey()
-                );
+                Ok(()) => {
+                    state.set_hotkey_status(true, None);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    tracing::warn!(
+                        "Global shortcut `{}` registration skipped: {msg}",
+                        default_spotlight_hotkey()
+                    );
+                    state.set_hotkey_status(false, Some(msg));
+                }
             }
+
+            // Background thread: complete initial FTS5 `sync_index` & pre-warm `JIEBA` off the UI thread (#41 Opt#3).
+            let weak_for_warmup = Arc::downgrade(&state);
+            let _ = std::thread::Builder::new()
+                .name("inkant-index-warmup".to_string())
+                .spawn(move || {
+                    if let Some(st) = weak_for_warmup.upgrade()
+                        && let Err(err) = st.run_background_warmup()
+                    {
+                        tracing::warn!("Background search index warmup failed: {err}");
+                    }
+                });
 
             // Start zero-polling blocking VaultWatcher thread (`recv_events_blocking`) to sync
             // external Markdown edits & emit `vault-updated` with 0 idle CPU wakeups.
@@ -1862,6 +3129,7 @@ pub fn run() {
             list_assets,
             search_assets,
             save_asset,
+            toggle_asset_pin_cmd,
             delete_asset,
             record_use,
             paste_and_hide,
@@ -1873,9 +3141,13 @@ pub fn run() {
             list_asset_snapshots,
             diff_texts,
             toggle_snapshot_star,
+            lint_prompt_health_cmd,
             list_model_profiles_cmd,
             save_provider_key,
             polish_prompt_cmd,
+            stream_quick_completion_cmd,
+            stream_model_arena_cmd,
+            cancel_llm_run_cmd,
             run_quick_completion_cmd,
             run_model_arena_cmd,
             append_few_shot_cmd,
@@ -1884,6 +3156,11 @@ pub fn run() {
             export_rules_cmd,
             import_assets_cmd,
             install_github_pack_cmd,
+            get_vault_stats_cmd,
+            reset_vault_stats_cmd,
+            export_vault_backup_cmd,
+            import_vault_backup_cmd,
+            save_binary_file_cmd,
             open_studio_window,
             close_studio_and_focus_spotlight,
         ])
@@ -1935,6 +3212,7 @@ mod tests {
                 description: Some("Updated".to_string()),
                 variables: vec![],
                 body: "Updated body {{ topic }}".to_string(),
+                pinned: false,
                 snapshot_label: Some("v2".to_string()),
             },
         )
@@ -1954,10 +3232,12 @@ mod tests {
                 description: None,
                 variables: vec![],
                 body: "Rule body".to_string(),
+                pinned: true,
                 snapshot_label: None,
             },
         )
         .expect("migrate kind");
+        assert!(migrated.frontmatter.pinned);
         assert_eq!(
             migrated.path,
             state.vault_dir.join("rules").join("rust-mentor.md")
@@ -1984,6 +3264,7 @@ mod tests {
                     description: None,
                     variables: vec![],
                     body: "x".to_string(),
+                    pinned: false,
                     snapshot_label: None,
                 },
             )
@@ -2001,6 +3282,7 @@ mod tests {
                     description: None,
                     variables: vec![],
                     body: "x".to_string(),
+                    pinned: false,
                     snapshot_label: None,
                 },
             )
@@ -2503,5 +3785,463 @@ mod tests {
             &state.vault_dir.to_string_lossy(),
         );
         assert_eq!(mcp_cfg["mcpServers"]["inkant"]["command"], "inkant");
+    }
+
+    #[test]
+    fn first_edit_records_baseline_snapshot_and_delete_purges_snapshots() {
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
+
+        let original_body = state
+            .snapshot()
+            .get("code-review")
+            .expect("starter card exists")
+            .body
+            .clone();
+
+        // Starter card initially has zero snapshots in Time-Machine.
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(list_snapshots(&conn, "code-review").unwrap().is_empty());
+        }
+
+        // First edit MUST save BOTH the untouched pre-edit baseline AND the new body (#41 High#6).
+        save_asset_in_state(
+            &state,
+            SaveAssetPayload {
+                id: "code-review".into(),
+                title: "Code Review Edited".into(),
+                alias: Some("cr".into()),
+                kind: AssetKind::Prompt,
+                tags: vec!["Rust".into()],
+                description: None,
+                variables: vec![],
+                body: "EDITED_V2_BODY {{ code }}".into(),
+                pinned: false,
+                snapshot_label: Some("v2".into()),
+            },
+        )
+        .expect("first edit ok");
+
+        {
+            let conn = state.db.lock().unwrap();
+            let snaps = list_snapshots(&conn, "code-review").unwrap();
+            assert_eq!(snaps.len(), 2, "expected baseline + v2 snapshots");
+            assert!(
+                snaps.iter().any(|s| s.body == original_body),
+                "pre-edit baseline body must be preserved"
+            );
+            assert!(
+                snaps.iter().any(|s| s.body == "EDITED_V2_BODY {{ code }}"),
+                "edited body must be recorded"
+            );
+        }
+
+        // Deleting asset MUST also purge its snapshots from SQLite (#41 Med#2).
+        delete_asset_in_state(&state, "code-review").expect("delete ok");
+        {
+            let conn = state.db.lock().unwrap();
+            assert!(
+                list_snapshots(&conn, "code-review").unwrap().is_empty(),
+                "orphan snapshots must be deleted when asset is deleted"
+            );
+        }
+    }
+
+    #[test]
+    fn starter_seeded_kv_meta_prevents_resurrection_after_deleting_all_cards() {
+        let dir = tempdir().expect("tempdir");
+        let vault_path = dir.path().join("vault");
+        let state = AppState::from_vault_dir(vault_path.clone()).expect("init state");
+        let all_ids: Vec<String> = state
+            .snapshot()
+            .summaries
+            .iter()
+            .map(|s| s.doc.frontmatter.id.clone())
+            .collect();
+        assert_eq!(all_ids.len(), 12);
+
+        for id in &all_ids {
+            delete_asset_in_state(&state, id).expect("delete starter card");
+        }
+        assert!(state.snapshot().summaries.is_empty());
+        drop(state);
+
+        // Re-opening vault after deleting all cards MUST NOT resurrect the 12 starter cards (#41 Med#2).
+        let reopened = AppState::from_vault_dir(vault_path).expect("reopen vault");
+        assert!(
+            reopened.snapshot().summaries.is_empty(),
+            "deleting all cards must stay empty across restart"
+        );
+    }
+
+    #[test]
+    fn write_tracked_creates_missing_parent_dirs_before_self_write_filter() {
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
+
+        // Brand-new Skill whose `skills/my-new-skill/` folder does not exist yet (#41 Med#8).
+        let saved = save_asset_in_state(
+            &state,
+            SaveAssetPayload {
+                id: "my-new-skill".into(),
+                title: "My New Skill".into(),
+                alias: Some("mns".into()),
+                kind: AssetKind::Skill,
+                tags: vec!["Agent".into()],
+                description: Some("Skill desc".into()),
+                variables: vec![],
+                body: "Skill instructions for {{ task }}".into(),
+                pinned: false,
+                snapshot_label: None,
+            },
+        )
+        .expect("save new skill");
+
+        assert!(saved.path.exists());
+        // Self-write watcher event for the new canonical skill file MUST be ignored.
+        assert!(
+            !state.has_external_watch_events(&[VaultEvent::Modified(saved.path.clone())]),
+            "newly created nested Skill self-write must be filtered out"
+        );
+    }
+
+    #[test]
+    fn pin_stats_backup_restore_and_prompt_health_end_to_end() {
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
+
+        // 1. Toggle pin & verify pinned_only search filter
+        let pinned_doc = toggle_asset_pin_in_state(&state, "code-review", true).expect("pin ok");
+        assert!(pinned_doc.frontmatter.pinned);
+        assert!(
+            fs::read_to_string(&pinned_doc.path)
+                .unwrap()
+                .contains("pinned: true")
+        );
+        {
+            let search = state.search.read().unwrap();
+            let hits = search.search_hot_path_filtered(
+                "",
+                20,
+                &SearchFilter {
+                    pinned_only: true,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "code-review");
+            assert!(hits[0].pinned);
+        }
+
+        // 2. Record usage with chars_saved -> verify VaultStats & reset_vault_stats
+        state
+            .record_usage_internal("code-review", 1_000)
+            .expect("record use");
+        let stats = get_vault_stats_in_state(&state).expect("get stats");
+        assert_eq!(stats.total_assets, 12);
+        assert_eq!(stats.pinned_count, 1);
+        assert_eq!(stats.total_uses, 1);
+        assert_eq!(stats.total_chars_saved, 1_000);
+        assert!((stats.estimated_minutes_saved - 4.0).abs() < 1e-6);
+
+        reset_vault_stats_in_state(&state).expect("reset stats");
+        let after_reset = get_vault_stats_in_state(&state).expect("stats after reset");
+        assert_eq!(after_reset.total_uses, 0);
+        assert_eq!(after_reset.total_chars_saved, 0);
+        {
+            let search = state.search.read().unwrap();
+            let freq = search.search_hot_path_filtered(
+                "",
+                20,
+                &SearchFilter {
+                    frequent_only: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                freq.is_empty(),
+                "reset_vault_stats must clear in-memory use_count immediately"
+            );
+        }
+
+        // 3. Export & restore JSON backup (skip / rename / overwrite)
+        let backup_json = export_vault_backup_in_state(&state).expect("export backup");
+        let rep_skip =
+            import_vault_backup_in_state(&state, &backup_json, "skip").expect("restore skip");
+        assert_eq!(rep_skip.skipped, 12);
+        assert_eq!(rep_skip.imported, 0);
+
+        let rep_rename =
+            import_vault_backup_in_state(&state, &backup_json, "rename").expect("restore rename");
+        assert_eq!(rep_rename.renamed, 12);
+        assert_eq!(state.snapshot().summaries.len(), 24);
+
+        assert!(import_vault_backup_in_state(&state, &backup_json, "invalid-policy").is_err());
+
+        // 4. Prompt health linter resolves vault `@include`, dangling includes, undeclared vars & secrets
+        let report = lint_prompt_health_in_state(
+            &state,
+            "lint-demo",
+            "@include(no-ai-slop)\n@include(does-not-exist)\nReview {{ target_code }} with key sk-proj-1234567890abcdefghijklmnop",
+            &[],
+        );
+        assert_eq!(report.resolved_includes, vec!["no-ai-slop".to_string()]);
+        assert_eq!(report.dangling_includes, vec!["does-not-exist".to_string()]);
+        assert_eq!(report.undeclared_vars, vec!["target_code".to_string()]);
+        assert_eq!(report.cost_estimates.len(), 5);
+        assert!(report.score < 50);
+    }
+
+    #[test]
+    fn llm_run_cancellation_guard_and_per_model_arena_isolation() {
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
+
+        // Cancel unknown run returns false
+        assert!(!state.cancel_llm_run("missing-run"));
+
+        {
+            let (rx, _guard) = state.register_llm_run("run-42".to_string());
+            assert!(!*rx.borrow());
+            assert!(state.cancel_llm_run("run-42"));
+            assert!(*rx.borrow());
+        }
+        // RAII Drop guard cleans up active_llm_runs automatically
+        assert!(!state.cancel_llm_run("run-42"));
+
+        // Per-model fault isolation: DeepSeek keyring Err + Claude missing key MUST NOT fail Ollama or GPT-4.1 mini
+        struct PartialFlakyStore;
+        impl SecretStore for PartialFlakyStore {
+            fn set_secret(&self, _account: &str, _secret: &str) -> Result<(), SecurityError> {
+                Ok(())
+            }
+            fn get_secret(&self, account: &str) -> Result<Option<String>, SecurityError> {
+                match account {
+                    "provider:deepseek" => Err(SecurityError::Keyring("keyring locked".into())),
+                    "provider:openai" => Ok(Some("sk-valid-openai".into())),
+                    _ => Ok(None),
+                }
+            }
+            fn delete_secret(&self, _account: &str) -> Result<(), SecurityError> {
+                Ok(())
+            }
+        }
+
+        let slots = prepare_arena_slots(
+            &PartialFlakyStore,
+            &[
+                "deepseek-chat".into(),
+                "claude-sonnet-4-5".into(),
+                "gpt-4.1-mini".into(),
+                "qwen2.5:7b".into(),
+            ],
+            "hello",
+            None,
+        );
+        assert_eq!(slots.len(), 4);
+        assert!(matches!(
+            slots[0],
+            PreparedArenaSlot::Failed { index: 0, .. }
+        ));
+        assert!(matches!(
+            slots[1],
+            PreparedArenaSlot::Failed { index: 1, .. }
+        ));
+        assert!(matches!(
+            slots[2],
+            PreparedArenaSlot::Ready { index: 2, .. }
+        ));
+        assert!(matches!(
+            slots[3],
+            PreparedArenaSlot::Ready { index: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn github_pack_case_insensitive_matching_and_reinstall_without_self_collision() {
+        // Mixed-case GitHub owner/repo in download_url MUST match case-insensitively (#41 Med#5)
+        let mixed_case_entry = serde_json::json!({
+            "type": "file",
+            "name": "reviewer.md",
+            "download_url": "https://raw.githubusercontent.com/OctoCat/Awesome-Prompts/main/reviewer.md"
+        });
+        assert!(validate_pack_entry("octocat", "awesome-prompts", &mixed_case_entry).is_some());
+
+        // Reinstalling the same pack MUST exclude existing cards in `packs/octocat-prompts` from `used_ids`
+        let dir = tempdir().expect("tempdir");
+        let state = AppState::from_vault_dir(dir.path().join("vault")).expect("init state");
+        let pack_file = state.vault_dir.join("packs/octocat-prompts/architect.md");
+        fs::create_dir_all(pack_file.parent().unwrap()).unwrap();
+        let raw_md = "---\nid: pack-architect\ntitle: Pack Architect\nkind: prompt\n---\n\nDesign {{ system }}\n";
+        fs::write(&pack_file, raw_md).unwrap();
+        state.sync_from_disk().expect("sync installed pack");
+
+        let snap = state.snapshot();
+        let mut used = collect_used_ids_excluding_pack(&state.vault_dir, &snap, "octocat-prompts");
+        assert!(
+            !used.contains("pack-architect"),
+            "existing card in same pack must be excluded to avoid self-collision on reinstall"
+        );
+        assert!(
+            used.contains("code-review"),
+            "non-pack vault cards must remain protected from collision"
+        );
+
+        let (doc, _) =
+            sanitize_pack_doc("octocat", "prompts", &pack_file, raw_md, &mut used).unwrap();
+        assert_eq!(
+            doc.frontmatter.id, "pack-architect",
+            "reinstalling same pack must keep original card ID"
+        );
+    }
+
+    #[test]
+    fn pure_rust_base64_and_hardened_binary_file_export() {
+        // Pure-Rust Base64 decoding (standard, data URI, whitespace, padding)
+        assert_eq!(
+            decode_base64_bounded("SGVsbG8gSW5rYW50IQ==", 1024).unwrap(),
+            b"Hello Inkant!"
+        );
+        assert_eq!(
+            decode_base64_bounded("data:image/png;base64,iVBORw0K", 1024).unwrap(),
+            vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]
+        );
+        assert!(decode_base64_bounded("not!valid!base64", 1024).is_err());
+        assert!(decode_base64_bounded("AAAA", 2).is_err());
+
+        // Filename sanitization blocks traversal, reserved names, hidden files, executables
+        assert_eq!(
+            sanitize_export_filename("inkant-code-review@2x.png", "image/png").unwrap(),
+            "inkant-code-review@2x.png"
+        );
+        assert_eq!(
+            sanitize_export_filename("inkant-backup", "application/json;charset=utf-8").unwrap(),
+            "inkant-backup.json"
+        );
+        for bad in [
+            "../evil.png",
+            "sub/evil.png",
+            "CON.png",
+            "NUL.json",
+            ".hidden.png",
+            "payload.exe",
+            "run.sh",
+            "file:ads.png",
+            "",
+        ] {
+            assert!(
+                sanitize_export_filename(bad, "image/png").is_err(),
+                "expected export filename rejection: {bad}"
+            );
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let p1 = save_binary_file_to_dir(dir.path(), "inkant-card@2x.png", "SGVsbG8=", "image/png")
+            .expect("save first file");
+        let p2 = save_binary_file_to_dir(dir.path(), "inkant-card@2x.png", "V29ybGQ=", "image/png")
+            .expect("save second non-colliding file");
+        assert_ne!(p1, p2);
+        assert_eq!(fs::read(&p1).unwrap(), b"Hello");
+        assert_eq!(fs::read(&p2).unwrap(), b"World");
+    }
+
+    #[test]
+    fn git_repo_validation_cache_and_deferred_warmup_work_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let vault_path = dir.path().join("vault");
+        let state = AppState::from_vault_dir_deferred(vault_path).expect("deferred init");
+        // Hot-path search works immediately before background warmup!
+        {
+            let search = state.search.read().unwrap();
+            assert!(!search.search_hot_path("cr", 5).is_empty());
+        }
+        // Background warmup populates SQLite FTS5 & warms Jieba
+        let synced = state.run_background_warmup().expect("warmup ok");
+        assert_eq!(synced, 12);
+        {
+            let conn = state.db.lock().unwrap();
+            let search = state.search.read().unwrap();
+            let hits = search.search_hybrid(&conn, "高危缺陷", 5).unwrap();
+            assert!(!hits.is_empty());
+        }
+
+        // Hotkey status round-trips cleanly
+        state.set_hotkey_status(false, Some("Alt+Space busy".into()));
+        assert_eq!(
+            state.get_hotkey_status(),
+            (false, Some("Alt+Space busy".into()))
+        );
+
+        // Non-Git directory MUST be rejected cleanly by `refresh_git_context` (#41 High#3)
+        let non_git = dir.path().join("plain-dir");
+        fs::create_dir_all(&non_git).unwrap();
+        assert!(state.refresh_git_context(&non_git).is_err());
+
+        // Real temporary Git repo returns full diff, caches within 1.5s, and renders SSTI-safely
+        let repo = dir.path().join("demo-repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_ok = Command::new("git")
+            .args(["-C"])
+            .arg(&repo)
+            .args(["init", "-b", "main"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if git_ok {
+            let _ = Command::new("git")
+                .args(["-C"])
+                .arg(&repo)
+                .args(["config", "user.email", "test@inkant.dev"])
+                .status();
+            let _ = Command::new("git")
+                .args(["-C"])
+                .arg(&repo)
+                .args(["config", "user.name", "Inkant Test"])
+                .status();
+            fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+            let _ = Command::new("git")
+                .args(["-C"])
+                .arg(&repo)
+                .args(["add", "."])
+                .status();
+            let _ = Command::new("git")
+                .args(["-C"])
+                .arg(&repo)
+                .args(["commit", "-m", "init"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            // Inject SSTI-looking line in diff to prove cached injection is SSTI-proof!
+            fs::write(
+                repo.join("lib.rs"),
+                "pub fn v() -> i32 { 2 } // {{ 7 * 7 }}\n",
+            )
+            .unwrap();
+
+            let (branch, diff) = state.refresh_git_context(&repo).expect("git repo ok");
+            assert_eq!(branch, "main");
+            assert!(diff.contains("{{ 7 * 7 }}"));
+            assert_eq!(state.git_cache.lock().unwrap().len(), 1);
+
+            let rendered = render_prompt_in_state(
+                &state,
+                "git-test",
+                "Branch={{ git.branch }}\nDiff:\n{{ git.diff }}",
+                HashMap::new(),
+                None,
+                Some(repo.to_string_lossy().into_owned()),
+                None,
+            )
+            .expect("cached git render ok");
+            assert!(rendered.rendered.contains("Branch=main"));
+            assert!(
+                rendered.rendered.contains("{{ 7 * 7 }}"),
+                "git diff must stay literal (SSTI-safe): {}",
+                rendered.rendered
+            );
+            assert!(!rendered.rendered.contains("49"));
+        }
     }
 }

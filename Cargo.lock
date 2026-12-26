@@ -2156,7 +2156,9 @@ dependencies = [
  "inkant-search",
  "inkant-security",
  "inkant-template",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -2209,6 +2211,8 @@ dependencies = [
  "eventsource-stream",
  "futures-util",
  "inkant-core",
+ "inkant-security",
+ "inkant-template",
  "reqwest",
  "serde",
  "serde_json",
